@@ -20,3 +20,11 @@ buildt
 log
 out
 .vs
+datasets
+results
+build-prof
+build-c*
+build*
+*.patch
+perf.data
+data/

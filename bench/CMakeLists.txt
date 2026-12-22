@@ -1,5 +1,2 @@
-add_executable(marketSimulation market_simulation.cpp)
-target_link_libraries(marketSimulation PRIVATE libexchange)
-
-add_executable(simulation_generator simulation_generator.cpp)
-target_link_libraries(simulation_generator PRIVATE libexchange)
+add_executable(abReplay ab_replay.cpp)
+target_link_libraries(abReplay PRIVATE libexchange)

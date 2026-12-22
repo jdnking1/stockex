@@ -1,0 +1,371 @@
+// The parts of the generic book on their own: every order queue against a model
+// queue, every level structure against a std::set, and the tick grid.
+#include <algorithm>
+#include <cstdint>
+#include <iterator>
+#include <list>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "book/catalog.hpp"
+
+namespace stockex::book {
+namespace {
+
+using models::OrderId;
+
+// ================================================================ order queues
+
+template <class Q> class QueueTest : public ::testing::Test {};
+using Queues = ::testing::Types<ChunkQueue<1>, ChunkQueue<4>, ChunkQueue<64>, ChunkQueue<128>, ChunkQueue<300>, ListQueue>;
+TYPED_TEST_SUITE(QueueTest, Queues);
+
+static_assert(OrderQueue<ChunkQueue<128>> && OrderQueue<ListQueue>);
+
+TYPED_TEST(QueueTest, StartsEmpty) {
+  typename TypeParam::Context ctx{std::size_t{16}};
+  TypeParam q{ctx};
+  EXPECT_TRUE(q.empty());
+  EXPECT_EQ(q.front(), nullptr);
+  q.pop();  // no-op
+  EXPECT_TRUE(q.empty());
+}
+
+// Random pushes, removals anywhere and pops, checked against a std::list after every
+// step: FIFO order, contents and handles that stay valid while their order lives.
+TYPED_TEST(QueueTest, MatchesAModelQueue) {
+  typename TypeParam::Context ctx{std::size_t{4'096}};
+  auto q = std::make_unique<TypeParam>(ctx);
+  struct Live {
+    OrderId id;
+    typename TypeParam::Handle h;
+  };
+  std::list<Live> model;
+  std::mt19937_64 rng(3);
+  OrderId next = 1;
+  for (int step = 0; step < 50'000; ++step) {
+    const auto r = rng() % 10;
+    if (r < 5 || model.empty()) {
+      auto h = q->push({next, static_cast<models::Quantity>(next % 97 + 1)});
+      ASSERT_TRUE(TypeParam::valid(h));
+      EXPECT_EQ(TypeParam::get(h)->orderId_, next);
+      model.push_back({next++, h});
+    } else if (r < 8) {
+      auto it = std::next(model.begin(), static_cast<std::ptrdiff_t>(rng() % model.size()));
+      ASSERT_EQ(TypeParam::get(it->h)->orderId_, it->id);
+      q->remove(it->h);
+      model.erase(it);
+    } else {
+      ASSERT_NE(q->front(), nullptr);
+      ASSERT_EQ(q->front()->orderId_, model.front().id);
+      q->pop();
+      model.pop_front();
+    }
+    ASSERT_EQ(q->empty(), model.empty());
+    if (!model.empty()) {
+      ASSERT_EQ(q->front()->orderId_, model.front().id) << "step " << step;
+    }
+  }
+  while (!model.empty()) {
+    ASSERT_EQ(q->front()->orderId_, model.front().id);
+    q->pop();
+    model.pop_front();
+  }
+  EXPECT_TRUE(q->empty());
+  q.reset();  // the queue gives back all its storage: a new one can use all of it
+  TypeParam again{ctx};
+  for (int i = 0; i < 64; ++i)
+    ASSERT_TRUE(TypeParam::valid(again.push({static_cast<OrderId>(i), 1})));
+}
+
+// One order rests at the front while others come and go behind it: storage must not
+// leak (a chunk emptied behind the resting order goes back to the pool).
+TYPED_TEST(QueueTest, ChurnBehindARestingOrderDoesNotExhaustThePool) {
+  typename TypeParam::Context ctx{std::size_t{2}};
+  TypeParam q{ctx};
+  ASSERT_TRUE(TypeParam::valid(q.push({1, 10})));
+  for (OrderId id = 2; id < 10'000; ++id) {
+    auto h = q.push({id, 10});
+    ASSERT_TRUE(TypeParam::valid(h)) << "pool exhausted after " << id - 2 << " add+cancel cycles";
+    q.remove(h);
+  }
+  ASSERT_NE(q.front(), nullptr);
+  EXPECT_EQ(q.front()->orderId_, 1u);
+}
+
+TYPED_TEST(QueueTest, PushFailsWhenThePoolIsEmpty) {
+  typename TypeParam::Context ctx{std::size_t{1}};
+  TypeParam a{ctx};
+  std::size_t pushed = 0;
+  while (TypeParam::valid(a.push({static_cast<OrderId>(pushed), 1})))
+    ASSERT_LT(++pushed, 1'000u);
+  EXPECT_GE(pushed, 1u);
+  a.pop();  // frees a slot (or the chunk once empty)
+  if (pushed == 1) {
+    EXPECT_TRUE(TypeParam::valid(a.push({99, 1})));
+  }
+}
+
+// ================================================================ order indexes
+
+struct FakeRecord {
+  std::uint64_t a{};
+  void *b{};
+  auto operator==(const FakeRecord &) const -> bool = default;
+};
+
+template <class I> class IndexTest : public ::testing::Test {};
+using Indexes = ::testing::Types<HashIndex::Impl<FakeRecord>, StdUnorderedIndex<false>::Impl<FakeRecord>,
+                                 StdUnorderedIndex<true>::Impl<FakeRecord>, StdMapIndex::Impl<FakeRecord>>;
+TYPED_TEST_SUITE(IndexTest, Indexes);
+
+static_assert(OrderIndexImpl<HashIndex::Impl<FakeRecord>, FakeRecord> &&
+              OrderIndexImpl<StdMapIndex::Impl<FakeRecord>, FakeRecord>);
+
+// Ids as an engine-wide sequence: increasing with gaps, 64-bit; orders live a random
+// while (most briefly, a few for long). The index is checked against a std::map after
+// every step, and fully at intervals.
+TYPED_TEST(IndexTest, MatchesAMapModel) {
+  BookConfig cfg;
+  cfg.maxOrders = 4'096;  // HashIndex: 8,192 slots, kept up to half full
+  auto index = std::make_unique<TypeParam>(cfg);
+  std::map<OrderId, FakeRecord> model;
+  std::vector<OrderId> live;
+  std::mt19937_64 rng(17);
+  OrderId next = (OrderId{1} << 40) + 3;
+  for (int step = 0; step < 200'000; ++step) {
+    if (live.size() < 4'000 && (rng() % 2 || live.empty())) {
+      const OrderId id = next;
+      next += 1 + rng() % 40;
+      const FakeRecord r{id * 3, reinterpret_cast<void *>(static_cast<std::uintptr_t>(id))};
+      index->insert(id, r);
+      model.emplace(id, r);
+      live.push_back(id);
+    } else {
+      // mostly recent orders leave, sometimes an old one
+      const std::size_t i = rng() % 4 ? live.size() - 1 - rng() % std::min<std::size_t>(live.size(), 16)
+                                       : rng() % live.size();
+      const OrderId id = live[i];
+      auto pos = index->find(id);
+      ASSERT_TRUE(index->found(pos)) << id;
+      ASSERT_EQ(index->get(pos), model.at(id));
+      index->get(pos).a += 1;  // records are writable in place
+      model.at(id).a += 1;
+      index->erase(pos);
+      model.erase(id);
+      live[i] = live.back();
+      live.pop_back();
+      ASSERT_FALSE(index->found(index->find(id)));
+      ASSERT_EQ(index->lookup(id), nullptr);
+    }
+    if (step % 10'000 == 0) {
+      for (const auto &[id, r] : model) {
+        const FakeRecord *got = index->lookup(id);
+        ASSERT_NE(got, nullptr) << "step " << step << " id " << id;
+        ASSERT_EQ(*got, r);
+      }
+      for (OrderId probe = next; probe < next + 50; ++probe)
+        ASSERT_EQ(index->lookup(probe), nullptr);
+    }
+  }
+}
+
+// Ids whose home slots collide in HashIndex: erasing from the middle of a probe chain
+// (and across the end of the table) must keep every other id findable.
+TEST(HashIndexTest, CollidingIdsSurviveErasure) {
+  BookConfig cfg;
+  cfg.maxOrders = 64;  // 128 slots
+  HashIndex::Impl<FakeRecord> index{cfg};
+  for (std::size_t target : {std::size_t{5}, std::size_t{127}}) {  // a middle slot, the last slot
+    std::vector<OrderId> same;
+    for (OrderId id = 1; same.size() < 6; ++id)
+      if (index.home(id) == target)
+        same.push_back(id);
+    for (OrderId id : same)
+      index.insert(id, {id, nullptr});
+    for (std::size_t k : {std::size_t{2}, std::size_t{0}, std::size_t{3}}) {  // middle, first, last of what is left
+      index.erase(index.find(same[k]));
+      same.erase(same.begin() + static_cast<std::ptrdiff_t>(k));
+      for (OrderId id : same) {
+        ASSERT_NE(index.lookup(id), nullptr) << "target " << target << " id " << id;
+        EXPECT_EQ(index.lookup(id)->a, id);
+      }
+    }
+    for (OrderId id : same)
+      index.erase(index.find(id));
+  }
+}
+
+// ================================================================ level structures
+
+struct FakeQueueCtx {};
+struct FakeLevel {
+  models::Side side_;
+  Price price_;
+  FakeLevel(models::Side s, Price p, FakeQueueCtx &) noexcept : side_{s}, price_{p} {}
+};
+
+template <class Policy, class S> struct LevelCase {
+  using Levels = typename Policy::template Side<S, FakeLevel>;
+  using Side = S;
+};
+
+template <class C> class LevelsTest : public ::testing::Test {};
+using LevelCases = ::testing::Types<
+    LevelCase<Walk, Bid>, LevelCase<Walk, Ask>, LevelCase<Tree<>, Bid>, LevelCase<Tree<>, Ask>,
+    LevelCase<Tree<MallocNodes>, Bid>, LevelCase<Tree<PmrNodes, 0>, Ask>, LevelCase<Tree<FreeListNodes, 1>, Bid>,
+    LevelCase<Ladder<>, Bid>, LevelCase<Ladder<>, Ask>, LevelCase<Ladder<NasdaqGrid<>, 0>, Bid>,
+    LevelCase<Ladder<NasdaqGrid<>, 1>, Ask>,
+    // a grid that ends at $1: most prices of the test are off the grid (fallback tree)
+    LevelCase<Ladder<NasdaqGrid<1>>, Bid>, LevelCase<Ladder<NasdaqGrid<1>>, Ask>>;
+TYPED_TEST_SUITE(LevelsTest, LevelCases);
+
+static_assert(SideLevels<Walk::Side<Bid, FakeLevel>> && SideLevels<Ladder<>::Side<Ask, FakeLevel>>);
+
+// Random inserts (near the best, deep, on and off the tick grid, both ends of the
+// range) and erases, checked against a std::set: find, best, next and size.
+TYPED_TEST(LevelsTest, MatchesASetModel) {
+  using S = typename TypeParam::Side;
+  BookConfig cfg;
+  cfg.maxLevelsPerSide = 3'000;
+  FakeQueueCtx ctx;
+  NoStats stats;
+  auto levels = std::make_unique<typename TypeParam::Levels>(cfg);
+  std::set<Price, typename S::Compare> model;  // best first
+  std::mt19937_64 rng(5);
+  auto randomPrice = [&]() -> Price {
+    switch (rng() % 6) {
+    case 0: return static_cast<Price>(rng() % 20'000) * 10'000'000;                 // cents to $200
+    case 1: return static_cast<Price>(rng() % 10'000) * 100'000;                    // sub-dollar ticks
+    case 2: return static_cast<Price>(rng() % 2'000'000) * 1'000;                   // off the grid
+    case 3: return -static_cast<Price>(rng() % 1'000) * 10'000'000;                 // negative
+    case 4: return model.empty() ? Price{100} : *model.begin() + (S::better(1, 0) ? 1 : -1) * 10'000'000;  // new best
+    default: return model.empty() ? Price{100} : *model.rbegin() + (S::better(1, 0) ? -1 : 1) * 10'000'000;  // new worst
+    }
+  };
+  for (int step = 0; step < 40'000; ++step) {
+    if (model.size() < 2'500 && (rng() % 3 != 0 || model.empty())) {
+      const Price p = randomPrice();
+      if (model.contains(p)) {
+        ASSERT_NE(levels->find(p), nullptr);
+        continue;
+      }
+      auto *l = levels->insert(stats, p, ctx);
+      ASSERT_NE(l, nullptr);
+      ASSERT_EQ(l->price_, p);
+      ASSERT_EQ(l->side_, S::side);
+      model.insert(p);
+    } else {
+      auto it = std::next(model.begin(), static_cast<std::ptrdiff_t>(rng() % model.size()));
+      auto *l = levels->find(*it);
+      ASSERT_NE(l, nullptr);
+      levels->erase(l);
+      ASSERT_EQ(levels->find(*it), nullptr);
+      model.erase(it);
+    }
+    ASSERT_EQ(levels->size(), model.size());
+    if (model.empty()) {
+      ASSERT_EQ(levels->best(), nullptr);
+    } else {
+      ASSERT_NE(levels->best(), nullptr);
+      ASSERT_EQ(levels->best()->price_, *model.begin()) << "step " << step;
+    }
+    if (step % 2'000 == 0) {
+      std::vector<Price> got;
+      for (auto *l = levels->best(); l; l = levels->next(l))
+        got.push_back(l->price_);
+      ASSERT_EQ(got, std::vector<Price>(model.begin(), model.end())) << "step " << step;
+    }
+  }
+}
+
+TYPED_TEST(LevelsTest, FullSideRefusesAndRecycles) {
+  BookConfig cfg;
+  cfg.maxLevelsPerSide = 64;
+  FakeQueueCtx ctx;
+  NoStats stats;
+  typename TypeParam::Levels levels{cfg};
+  for (int round = 0; round < 3; ++round) {
+    for (int i = 0; i < 64; ++i)
+      ASSERT_NE(levels.insert(stats, Price{i} * 10'000'000 + round, ctx), nullptr);
+    EXPECT_EQ(levels.insert(stats, Price{-1}, ctx), nullptr);
+    while (levels.best())
+      levels.erase(levels.best());
+    EXPECT_EQ(levels.size(), 0u);
+  }
+}
+
+// ================================================================ tick grid
+
+using Grid = NasdaqGrid<>;
+
+TEST(NasdaqGrid, GridPointsAndTheirTicks) {
+  EXPECT_TRUE(Grid::onGrid(0));
+  EXPECT_TRUE(Grid::onGrid(100'000));             // $0.0001
+  EXPECT_FALSE(Grid::onGrid(150'000));
+  EXPECT_TRUE(Grid::onGrid(999'900'000));         // $0.9999
+  EXPECT_TRUE(Grid::onGrid(1'000'000'000));       // $1
+  EXPECT_FALSE(Grid::onGrid(1'000'100'000));      // $1.0001: sub-penny above $1
+  EXPECT_TRUE(Grid::onGrid(1'010'000'000));       // $1.01
+  EXPECT_TRUE(Grid::onGrid(Grid::kMaxPrice));
+  EXPECT_FALSE(Grid::onGrid(Grid::kMaxPrice + 10'000'000));
+  EXPECT_FALSE(Grid::onGrid(-10'000'000));
+  for (Price p : {Price{0}, Price{100'000}, Price{999'900'000}, Price{1'000'000'000}, Price{1'010'000'000},
+                  Price{180'050'000'000}, Grid::kMaxPrice})
+    EXPECT_EQ(Grid::price(Grid::tick(p)), p) << p;
+  EXPECT_EQ(Grid::tick(Grid::kMaxPrice), Grid::kTicks - 1);
+}
+
+TEST(NasdaqGrid, StrictNeighbourTicks) {
+  std::mt19937_64 rng(9);
+  for (int i = 0; i < 200'000; ++i) {
+    const Price p = static_cast<Price>(rng() % static_cast<std::uint64_t>(Grid::kMaxPrice + 2'000'000'000)) - 1'000'000'000;
+    const auto above = Grid::firstTickAbove(p);
+    const auto below = Grid::lastTickBelow(p);
+    if (above != Grid::npos) {
+      ASSERT_GT(Grid::price(above), p);
+      if (above > 0) {
+        ASSERT_LE(Grid::price(above - 1), p);
+      }
+    } else {
+      ASSERT_GE(p, Grid::kMaxPrice);
+    }
+    if (below != Grid::npos) {
+      ASSERT_LT(Grid::price(below), p);
+      if (below + 1 < Grid::kTicks) {
+        ASSERT_GE(Grid::price(below + 1), p);
+      }
+    } else {
+      ASSERT_LE(p, 0);
+    }
+  }
+}
+
+TEST(TickBitmapBook, MatchesASetModel) {
+  TickBitmap b{100'000};
+  std::set<std::size_t> model;
+  std::mt19937_64 rng(1);
+  for (int i = 0; i < 100'000; ++i) {
+    const std::size_t x = rng() % 100'000;
+    if (rng() % 2) {
+      b.set(x);
+      model.insert(x);
+    } else {
+      b.clear(x);
+      model.erase(x);
+    }
+    const std::size_t q = rng() % 100'000;
+    auto up = model.lower_bound(q);
+    ASSERT_EQ(b.nextAtOrAbove(q), up == model.end() ? TickBitmap::npos : *up);
+    auto down = model.upper_bound(q);
+    ASSERT_EQ(b.prevAtOrBelow(q), down == model.begin() ? TickBitmap::npos : *std::prev(down));
+  }
+}
+
+} // namespace
+} // namespace stockex::book

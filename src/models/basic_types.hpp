@@ -5,7 +5,9 @@
 #include <string>
 
 namespace stockex::models {
-using OrderId = uint32_t;
+/// Order ids come from the engine's sequence: unique for the whole trading day across
+/// every instrument, never reused.
+using OrderId = uint64_t;
 constexpr auto INVALID_ORDER_ID = std::numeric_limits<OrderId>::max();
 inline auto orderIdToString(OrderId id) -> std::string {
   if (id == INVALID_ORDER_ID) {
@@ -35,7 +37,11 @@ inline auto clientIdToString(ClientId id) -> std::string {
   return std::to_string(id);
 }
 
-using Price = uint16_t;
+/// Price in the venue's native resolution. For data from Databento this is
+/// 1e-9 of the quote currency (an int64, as in DBN), so sub-penny and negative
+/// prices (calendar spreads, some futures) are representable without tick
+/// conversion. INVALID_PRICE equals Databento's UNDEF_PRICE.
+using Price = int64_t;
 constexpr auto INVALID_PRICE = std::numeric_limits<Price>::max();
 inline auto priceToString(Price price) -> std::string {
   if (price == INVALID_PRICE) {
@@ -45,7 +51,7 @@ inline auto priceToString(Price price) -> std::string {
   return std::to_string(price);
 }
 
-using Quantity = uint16_t;
+using Quantity = uint32_t;
 constexpr auto INVALID_QUANTITY = std::numeric_limits<Quantity>::max();
 inline auto quantityToString(Quantity quantity) -> std::string {
   if (quantity == INVALID_QUANTITY) {

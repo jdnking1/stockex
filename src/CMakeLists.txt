@@ -1,9 +1,3 @@
-file(GLOB SOURCES "*/*.cpp")
-
-add_library(libexchange STATIC ${SOURCES})
-
-option(BUILD_WITH_BITMAP "Build the bitmap version of the OrderQueue" ON)
-
-if(BUILD_WITH_BITMAP)
-    target_compile_definitions(libexchange PUBLIC USE_BITMAP_QUEUE)
-endif()
+# The engine is header-only (src/book, src/models, src/utils).
+add_library(libexchange INTERFACE)
+target_include_directories(libexchange INTERFACE ${PROJECT_SOURCE_DIR}/src)
