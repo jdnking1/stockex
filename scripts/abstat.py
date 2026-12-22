@@ -395,11 +395,18 @@ def main():
                 what.append(f"build {i['build']}")
             if i["flags"].strip():
                 what.append(f"flags {i['flags'].replace(';', ',').strip()}")
+            cfgs = sorted({read_meta(p + ".meta").get("config", "") for p in prefixes} - {""})
+            if cfgs:
+                what.append(f"config {'/'.join(cfgs)}")
             clock = f", core {clocks[v]:.3f} GHz" if clocks[v] else ""
             print(f"    {v} = {i['label']:<{max(len(na), len(nb))}}   {', '.join(what)}   ({len(prefixes)} runs{clock})")
         if len(units) > 1:
             print(f"    error: runs in different units ({', '.join(sorted(units))}): not comparable, skipped")
             continue
+        configs = {read_meta(p + ".meta").get("config") for p in pa + pb} - {None}
+        if len(configs) > 1:
+            print(f"    warning: the books ran at different configs ({', '.join(sorted(configs))}): "
+                  "the order index size alone changes latency")
         if mlock_off:
             print(f"    warning: {mlock_off} runs without mlockall (page faults possible in timed ops)")
         if min(len(pa), len(pb)) < 5:

@@ -1,43 +1,30 @@
-// ab_replay.cpp - A/B replay benchmark of order books.
+// ab_replay.cpp - A/B replay benchmark of order books on real market data.
 //
-// The book is chosen by name at runtime from the catalog (src/book/catalog.hpp;
-// `abReplay --list` shows them). Every book replays the same dataset with the same
-// measurement code. Order ids are the dataset's: the venue's order references for real
-// data (an exchange-wide sequence, so each book sees a sparse subset), the generator's
-// sequence for synthetic data. Pinning is left
-// to the launcher (bench / ab_orderbook.sh) unless --cpu is given.
+// Replays a day of Nasdaq TotalView (scripts/mbo_to_events.py) on one book of the
+// catalog (src/book/catalog.hpp), checks the book against the feed, and times every
+// operation. Order ids are the venue's order references (an exchange-wide sequence, so
+// each book sees a sparse subset). Pinning is left to the launcher (bench /
+// ab_orderbook.sh) unless --cpu is given.
 //
 //   abReplay --list
 //     the book names, with what each is made of
 //
-//   abReplay <dataset.bin> <book> [--out PREFIX] [--warmup N] [--cpu N] [--no-mlock]
-//                                 [--timer pmc|none]
-//     writes PREFIX_ADD.u32, PREFIX_CANCEL.u32, PREFIX_MATCH.u32 (uint32 core cycles per
-//     operation, little endian, timer read overhead subtracted) and PREFIX.meta (key=value)
-//     The .meta also holds, per operation type, instructions per op and IPC (all ops, and
-//     the slowest 1%), and the core clock measured around the timed pass (core_ghz), which
-//     turns cycles into an ns estimate.
+//   abReplay <file.events> <book> [--mode book|match] [--config NAME] [--max-orders N]
+//            [--max-levels N] [--max-offgrid N] [--check-every N] [--out PREFIX]
+//            [--warmup N] [--timer pmc|none] [--cpu N] [--no-mlock]
+//     writes PREFIX_<OP>.u32 (uint32 core cycles per operation, little endian, timer
+//     read overhead subtracted) and PREFIX.meta (key=value): per operation type,
+//     instructions per op and IPC (all ops, and the slowest 1%), and the core clock
+//     measured around the timed pass (core_ghz) for an ns estimate.
 //
+//   --config     the book's capacities: small, standard (default), large or ipo
+//                (BookConfig, src/book/config.hpp). --max-orders, --max-levels (per side)
+//                and --max-offgrid (off-grid levels per side) override one limit.
 //   --timer pmc  (default) core cycle and retired-instruction counters read with rdpmc:
-//                1-cycle resolution. Results stay in cycles: a cycle is the unit the code
-//                is actually executed in, and cycles compare across runs as long as
-//                nothing but the core clock changes. Counts kernel cycles too when
-//                perf_event_paranoid <= 1, otherwise user cycles only (interrupt time
-//                inside an op is then not seen).
-//   --timer none no per-operation timing: for `perf record`, so the profile shows only
-//                order book code. Prints the wall time per replay pass; writes no
-//                latency files.
-//
-//   abReplay <dataset.bin> --verify [BOOK...]
-//     replays each book (default: all) in lockstep with the reference book (a slow,
-//     obviously correct one: src/book/reference_book.hpp) and stops at the first event
-//     whose outcome differs
-//
-//   abReplay <file.events> <book> --real [--mode book|match] [--check-every N] ...
-//     real market data from scripts/mbo_to_events.py, checked against the feed
-//
-// MATCH latencies are recorded only for matches that filled something (same rule as
-// marketSimulation); every book sees exactly the same events, so the sets are identical.
+//                1-cycle resolution. Counts kernel cycles too when
+//                perf_event_paranoid <= 1, otherwise user cycles only.
+//   --timer none no per-operation timing: for `perf record`, or to check a book against
+//                the feed. Prints the wall time per replay pass; writes no latency files.
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -70,12 +57,9 @@
 #include <x86intrin.h>
 
 #include "book/catalog.hpp"
-#include "book/reference_book.hpp"
+#include "book/config.hpp"
 #include "real_event.hpp"
-#include "simulation_event.hpp"
 
-using stockex::benchmarks::EventType;
-using stockex::benchmarks::SimulationEvent;
 
 namespace {
 
@@ -98,6 +82,39 @@ template <class Book> constexpr auto levelInfo() -> LevelInfo {
 template <class F> auto withBook(std::string_view name, F &&f) -> bool {
   return stockex::book::catalog::with(name, f);
 }
+
+auto errorName(stockex::book::BookError e) -> std::string_view {
+  using enum stockex::book::BookError;
+  switch (e) {
+  case UnknownOrderId: return "unknown order id";
+  case OrderCapacityExhausted: return "order capacity exhausted";
+  case PriceLevelCapacityExhausted: return "price level capacity exhausted";
+  case QueueCapacityExhausted: return "queue capacity exhausted";
+  case OffGridCapacityExhausted: return "off-grid level capacity exhausted";
+  }
+  return "?";
+}
+
+auto namedConfig(std::string_view name) -> std::optional<stockex::book::BookConfig> {
+  using stockex::book::BookConfig;
+  if (name == "small")
+    return BookConfig::small();
+  if (name == "standard")
+    return BookConfig::standard();
+  if (name == "large")
+    return BookConfig::large();
+  if (name == "ipo")
+    return BookConfig::ipo();
+  return std::nullopt;
+}
+
+struct RunConfig {
+  std::string name;
+  stockex::book::BookConfig book;
+  [[nodiscard]] auto text() const -> std::string {
+    return std::format("config {} ({} orders, {} levels per side)", name, book.maxOrders, book.maxLevelsPerSide);
+  }
+};
 
 auto listBooks() -> void {
   stockex::book::catalog::forEach([]<class Book>(std::string_view name) {
@@ -328,215 +345,7 @@ auto hashMatch(const stockex::book::MatchResult &m) noexcept -> uint64_t {
   return f.h;
 }
 
-// ---------------------------------------------------------------- dataset
-auto loadEvents(const std::string &path) -> std::vector<SimulationEvent> {
-  std::ifstream file(path, std::ios::binary | std::ios::ate);
-  if (!file) {
-    std::println(stderr, "cannot open dataset: {}", path);
-    std::exit(1);
-  }
-  const auto size = static_cast<std::size_t>(file.tellg());
-  if (size % sizeof(SimulationEvent) != 0) {
-    std::println(stderr, "dataset size is not a multiple of SimulationEvent ({} bytes)",
-                 sizeof(SimulationEvent));
-    std::exit(1);
-  }
-  std::vector<SimulationEvent> events(size / sizeof(SimulationEvent));
-  file.seekg(0, std::ios::beg);
-  if (!file.read(reinterpret_cast<char *>(events.data()),
-                 static_cast<std::streamsize>(size))) {
-    std::println(stderr, "read error: {}", path);
-    std::exit(1);
-  }
-  return events;
-}
-
-// ---------------------------------------------------------------- replay
-struct Recorder {
-  std::vector<uint64_t> add, cancel, match;            // cycles
-  std::vector<uint32_t> addIns, cancelIns, matchIns;   // retired instructions
-  std::size_t nAdd{}, nCancel{}, nMatch{};
-};
-
 auto clampIns(uint64_t v) noexcept -> uint32_t { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); }
-
-struct ReplayStats {
-  uint64_t checksum{14695981039346656037ull};
-  std::size_t prefill{}, adds{}, cancels{}, matches{}, matchesNoFill{};
-  std::size_t addFail{}, cancelFail{};
-};
-
-template <class Book, class Timer>
-auto replayOn(Book &bookRef, const std::vector<SimulationEvent> &events, Recorder *rec) -> ReplayStats {
-  Book *book = &bookRef;
-  ReplayStats st;
-  Fnv total;
-
-  for (const auto &e : events) {
-    switch (e.type) {
-    case EventType::PREFILL: {
-      auto r = book->addOrder(e.orderId, e.side, e.price, e.qty);
-      ++st.prefill;
-      if (!r.has_value())
-        ++st.addFail;
-      total.mix(hashResult(r));
-      break;
-    }
-    case EventType::ADD: {
-      const auto t0 = Timer::start();
-      auto r = book->addOrder(e.orderId, e.side, e.price, e.qty);
-      const auto t1 = Timer::stop();
-      ++st.adds;
-      if (r.has_value()) {
-        if (rec) {
-          rec->addIns[rec->nAdd] = clampIns(Timer::instructions(t0, t1));
-          rec->add[rec->nAdd++] = Timer::diff(t0, t1);
-        }
-      } else {
-        ++st.addFail;
-      }
-      total.mix(hashResult(r));
-      break;
-    }
-    case EventType::CANCEL: {
-      const auto t0 = Timer::start();
-      auto r = book->removeOrder(e.orderId);
-      const auto t1 = Timer::stop();
-      ++st.cancels;
-      if (r.has_value()) {
-        if (rec) {
-          rec->cancelIns[rec->nCancel] = clampIns(Timer::instructions(t0, t1));
-          rec->cancel[rec->nCancel++] = Timer::diff(t0, t1);
-        }
-      } else {
-        ++st.cancelFail;
-      }
-      total.mix(hashResult(r));
-      break;
-    }
-    case EventType::MATCH: {
-      const auto t0 = Timer::start();
-      auto r = book->match(e.side, e.price, e.qty);
-      const auto t1 = Timer::stop();
-      ++st.matches;
-      if (r.remaining_ != e.qty) {
-        if (rec) {
-          rec->matchIns[rec->nMatch] = clampIns(Timer::instructions(t0, t1));
-          rec->match[rec->nMatch++] = Timer::diff(t0, t1);
-        }
-      } else {
-        ++st.matchesNoFill;
-      }
-      total.mix(hashMatch(r));
-      break;
-    }
-    }
-  }
-  st.checksum = total.h;
-  return st;
-}
-
-template <class Book, class Timer>
-auto replay(const std::vector<SimulationEvent> &events, Recorder *rec) -> ReplayStats {
-  auto book = std::make_unique<Book>();
-  return replayOn<Book, Timer>(*book, events, rec);
-}
-
-// ---------------------------------------------------------------- verify
-auto describeMatch(const stockex::book::MatchResult &m) -> std::string {
-  std::string s = std::format("remaining={} overflow={} fills={}", m.remaining_, m.overflow_, m.fills_.size());
-  std::size_t shown = 0;
-  for (const auto &x : m.fills_) {
-    if (shown++ == 4) {
-      s += " ...";
-      break;
-    }
-    s += std::format(" [id={} px={} qty={} left={}]", x.orderId_, x.price_, x.quantity_, x.remaining_);
-  }
-  return s;
-}
-
-template <class Res> auto describeExpected(const Res &r) -> std::string {
-  return r.has_value() ? "ok" : std::format("error={}", std::to_underlying(r.error()));
-}
-
-template <class Ref, class Book>
-auto verifyPair(const std::vector<SimulationEvent> &events, std::string_view name) -> int {
-  auto ref = std::make_unique<Ref>();
-  auto book = std::make_unique<Book>();
-  std::size_t fills = 0;
-
-  for (std::size_t i = 0; i < events.size(); ++i) {
-    const auto &e = events[i];
-    std::string a, b;
-    bool same = true;
-
-    switch (e.type) {
-    case EventType::PREFILL:
-    case EventType::ADD: {
-      auto r1 = ref->addOrder(e.orderId, e.side, e.price, e.qty);
-      auto r2 = book->addOrder(e.orderId, e.side, e.price, e.qty);
-      same = hashResult(r1) == hashResult(r2);
-      if (!same) {
-        a = describeExpected(r1);
-        b = describeExpected(r2);
-      }
-      break;
-    }
-    case EventType::CANCEL: {
-      auto r1 = ref->removeOrder(e.orderId);
-      auto r2 = book->removeOrder(e.orderId);
-      same = hashResult(r1) == hashResult(r2);
-      if (!same) {
-        a = describeExpected(r1);
-        b = describeExpected(r2);
-      }
-      break;
-    }
-    case EventType::MATCH: {
-      auto r1 = ref->match(e.side, e.price, e.qty);
-      auto r2 = book->match(e.side, e.price, e.qty);
-      fills += r2.fills_.size();
-      same = hashMatch(r1) == hashMatch(r2);
-      if (!same) {
-        a = describeMatch(r1);
-        b = describeMatch(r2);
-      }
-      break;
-    }
-    }
-
-    if (!same) {
-      std::println("MISMATCH at event {} (type {} side {} price {} qty {} orderId {})", i,
-                   std::to_underlying(e.type), std::to_underlying(e.side), e.price, e.qty,
-                   e.orderId);
-      std::println("  reference: {}", a);
-      std::println("  {}: {}", name, b);
-      return 2;
-    }
-  }
-  std::println("  {:<30} identical to the reference book ({} fills)", name, fills);
-  return 0;
-}
-
-// Each named book (none: every book) against the reference book, in lockstep.
-auto verify(const std::vector<SimulationEvent> &events, std::vector<std::string> names) -> int {
-  if (names.empty()) {
-    stockex::book::catalog::forEach([&]<class Book>(std::string_view n) { names.emplace_back(n); });
-  }
-  for (const auto &name : names) {
-    int rc = 0;
-    if (!withBook(name, [&]<class Book>() { rc = verifyPair<stockex::book::ReferenceBook, Book>(events, name); })) {
-      std::println(stderr, "unknown book '{}' (abReplay --list shows the books)", name);
-      return 1;
-    }
-    if (rc != 0)
-      return rc;
-  }
-  std::println("verify OK: {} events, {} book{} produced the same outcomes as the reference book", events.size(), names.size(),
-               names.size() == 1 ? "" : "s");
-  return 0;
-}
 
 // ---------------------------------------------------------------- output
 // Raw cycles, timer overhead subtracted, as little-endian uint32 (an op longer than
@@ -752,9 +561,9 @@ auto checkBook(const Book &book, const LiveOrders &live, std::size_t at) -> std:
 
 template <class Book, class Timer>
 auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *rec,
-                std::size_t checkEvery) -> RealStats {
+                std::size_t checkEvery, const stockex::book::BookConfig &cfg) -> RealStats {
   using stockex::models::Side;
-  auto book = std::make_unique<Book>();
+  auto book = std::make_unique<Book>(cfg);
   LiveOrders live;
   live.reserve(4'000'000);
   RealStats st;
@@ -797,8 +606,8 @@ auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *
       auto r = book->addOrder(e.ref, sideOf(e.side), e.price, e.qty);
       const auto t1 = Timer::stop();
       if (!r) {
-        fail(i, std::format("addOrder failed with error {} (raise the book's limits?)",
-                            std::to_underlying(r.error())));
+        fail(i, std::format("addOrder failed: {} ({} live orders; a larger --config or --max-* option?)",
+                            errorName(r.error()), live.size()));
         return st;
       }
       live.emplace(e.ref, ExpectedOrder{e.price, e.qty, sideOf(e.side)});
@@ -1069,7 +878,8 @@ auto printWalkReport(const RealStats &st, const RealRecorder *rec, uint64_t over
 
 template <class Book>
 auto runReal(const std::string &path, const std::string &impl, const std::string &prefix, int warmup,
-             const std::string &timer, bool matchMode, std::size_t checkEvery, bool locked) -> int {
+             const std::string &timer, bool matchMode, std::size_t checkEvery, bool locked,
+             const RunConfig &config) -> int {
   constexpr LevelInfo info = levelInfo<Book>();
   const auto events = loadRealEvents(path);
   const char *mode = matchMode ? "match" : "book";
@@ -1080,20 +890,21 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
     for (int w = 0; w <= warmup; ++w) {
       const bool last = w == warmup;
       const int64_t t0 = monoRawNs();
-      st = replayReal<Book, NullTimer>(events, matchMode, nullptr, last ? checkEvery : 0);
+      st = replayReal<Book, NullTimer>(events, matchMode, nullptr, last ? checkEvery : 0, config.book);
       ns = monoRawNs() - t0;
       if (!st.error.empty())
         break;
     }
     if (!st.error.empty()) {
-      std::println(stderr, "{} ({} mode): the engine diverged from the feed\n  {}", impl, mode, st.error);
+      std::println(stderr, "{} ({} mode, {}): the engine diverged from the feed\n  {}", impl, mode, config.text(),
+                   st.error);
       return 2;
     }
     std::println("{} | {} events, {} mode | checksum {:#018x} | timer none | pass {:.1f} ms = {:.2f} ns/event "
-                 "(includes book setup) | checks OK: {} | max live {} | matched execs {} | auction execs {} | non-FIFO execs {}",
+                 "(includes book setup) | checks OK: {} | max live {} | matched execs {} | auction execs {} | non-FIFO execs {} | {}",
                  impl, events.size(), mode, st.checksum, static_cast<double>(ns) / 1e6,
                  static_cast<double>(ns) / static_cast<double>(events.size()), st.checks, st.maxLive,
-                 st.matchedExecs, st.auctionExecs, st.nonfifoExecs);
+                 st.matchedExecs, st.auctionExecs, st.nonfifoExecs, config.text());
     printAgeReport(st, nullptr, true);
     printWalkReport(st, nullptr, 0, nullptr, info);
     return 0;
@@ -1135,11 +946,11 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
   const auto slotsBefore = pmc.slots();
 
   auto pass = [&](RealRecorder *r, std::size_t every) {
-    return replayReal<Book, PmcTimer>(events, matchMode, r, every);
+    return replayReal<Book, PmcTimer>(events, matchMode, r, every, config.book);
   };
   for (int w = 0; w < warmup; ++w) {
     if (auto st = pass(nullptr, 0); !st.error.empty()) {
-      std::println(stderr, "{} ({} mode): the engine diverged from the feed\n  {}", impl, mode, st.error);
+      std::println(stderr, "{} ({} mode, {}): the engine diverged from the feed\n  {}", impl, mode, config.text(), st.error);
       return 2;
     }
   }
@@ -1149,7 +960,7 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
   const double ghz = (ghzBefore + ghzAfter) / 2;
   clockWarning(ghzBefore, ghzAfter);
   if (!st.error.empty()) {
-    std::println(stderr, "{} ({} mode): the engine diverged from the feed\n  {}", impl, mode, st.error);
+    std::println(stderr, "{} ({} mode, {}): the engine diverged from the feed\n  {}", impl, mode, config.text(), st.error);
     return 2;
   }
   if (pmc.slots() != slotsBefore) {
@@ -1168,6 +979,10 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
   if (std::FILE *m = std::fopen((prefix + ".meta").c_str(), "w")) {
     std::println(m, "impl={}", impl);
     std::println(m, "book={}", stockex::book::catalog::describe<Book>());
+    std::println(m, "config={}", config.name);
+    std::println(m, "max_orders={}", config.book.maxOrders);
+    std::println(m, "max_levels_per_side={}", config.book.maxLevelsPerSide);
+    std::println(m, "max_offgrid_levels_per_side={}", config.book.maxOffGridLevelsPerSide);
     std::println(m, "dataset={}", path);
     std::println(m, "input=real");
     std::println(m, "mode={}", mode);
@@ -1200,9 +1015,9 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
   }
 
   std::println("{} | {} events, {} mode | checksum {:#018x} | timer pmc, resolution {} cycle{}{} | "
-               "overhead {} cycles | core clock {:.3f} GHz | mlock {} | book checks OK: {}",
+               "overhead {} cycles | core clock {:.3f} GHz | mlock {} | book checks OK: {} | {}",
                impl, events.size(), mode, st.checksum, resolution, resolution == 1 ? "" : "s",
-               pmc.kernel ? "" : ", user cycles only", overhead, ghz, locked ? "yes" : "NO", st.checks);
+               pmc.kernel ? "" : ", user cycles only", overhead, ghz, locked ? "yes" : "NO", st.checks, config.text());
   for (std::size_t k = 0; k < kRealOps; ++k) {
     if (!rec.n[k])
       continue;
@@ -1213,133 +1028,11 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
   return ok ? 0 : 1;
 }
 
-// Synthetic dataset (simulation_generator) on one book.
-template <class Book>
-auto runSynthetic(const std::vector<SimulationEvent> &events, const std::string &dataset, const std::string &impl,
-                  const std::string &prefix, int warmup, const std::string &timer, bool locked) -> int {
-  Recorder rec;
-  for (const auto &e : events) {
-    rec.nAdd += e.type == EventType::ADD;
-    rec.nCancel += e.type == EventType::CANCEL;
-    rec.nMatch += e.type == EventType::MATCH;
-  }
-  rec.add.assign(rec.nAdd, 0);       // assign() touches every page now
-  rec.cancel.assign(rec.nCancel, 0);
-  rec.match.assign(rec.nMatch, 0);
-  rec.addIns.assign(rec.nAdd, 0);
-  rec.cancelIns.assign(rec.nCancel, 0);
-  rec.matchIns.assign(rec.nMatch, 0);
-  rec.nAdd = rec.nCancel = rec.nMatch = 0;
-
-  if (timer == "none") {
-    // Each pass builds a fresh book (timed separately), then replays (timed).
-    auto passes = [&]() {
-      int64_t setupNs = 0, replayNs = 0, teardownNs = 0;
-      ReplayStats st;
-      for (int w = 0; w <= warmup; ++w) {
-        const int64_t a = monoRawNs();
-        auto book = std::make_unique<Book>();
-        const int64_t b = monoRawNs();
-        st = replayOn<Book, NullTimer>(*book, events, nullptr);
-        const int64_t c = monoRawNs();
-        book.reset();
-        const int64_t d = monoRawNs();
-        if (w == warmup) {  // report the last pass
-          setupNs = b - a;
-          replayNs = c - b;
-          teardownNs = d - c;
-        }
-      }
-      std::println("{} | {} events | checksum {:#018x} | timer none | book setup {:.1f} ms | "
-                   "replay {:.3f} ms = {:.2f} ns/event | teardown {:.1f} ms",
-                   impl, events.size(), st.checksum, static_cast<double>(setupNs) / 1e6,
-                   static_cast<double>(replayNs) / 1e6,
-                   static_cast<double>(replayNs) / static_cast<double>(events.size()),
-                   static_cast<double>(teardownNs) / 1e6);
-    };
-    passes();
-    return 0;
-  }
-  const PmcSetup pmc = openPmc();
-  if (!pmc.error.empty()) {
-    std::println(stderr, "--timer pmc unavailable: {}", pmc.error);
-    return 3;
-  }
-  const Overhead ov = measureOverhead<PmcTimer>();
-  const uint64_t overhead = ov.cycles;
-  const uint64_t resolution = measureResolution<PmcTimer>();
-  const auto slotsBefore = pmc.slots();
-
-  auto run = [&](Recorder *r) { return replay<Book, PmcTimer>(events, r); };
-
-  for (int w = 0; w < warmup; ++w)
-    (void)run(nullptr);  // fresh book each pass: warms code paths and branch predictors
-  const double ghzBefore = measureCoreGhz();
-  const ReplayStats st = run(&rec);
-  const double ghzAfter = measureCoreGhz();
-  const double ghz = (ghzBefore + ghzAfter) / 2;
-  clockWarning(ghzBefore, ghzAfter);
-  if (pmc.slots() != slotsBefore) {
-    std::println(stderr, "error: a counter was moved during the run; results discarded");
-    return 4;
-  }
-  const IpcStats ipcAdd = ipcStats(rec.add, rec.addIns, rec.nAdd, ov);
-  const IpcStats ipcCancel = ipcStats(rec.cancel, rec.cancelIns, rec.nCancel, ov);
-  const IpcStats ipcMatch = ipcStats(rec.match, rec.matchIns, rec.nMatch, ov);
-
-  bool ok = writeCycles(prefix + "_ADD.u32", rec.add, rec.nAdd, overhead);
-  ok &= writeCycles(prefix + "_CANCEL.u32", rec.cancel, rec.nCancel, overhead);
-  ok &= writeCycles(prefix + "_MATCH.u32", rec.match, rec.nMatch, overhead);
-
-  if (std::FILE *m = std::fopen((prefix + ".meta").c_str(), "w")) {
-    std::println(m, "impl={}", impl);
-    std::println(m, "book={}", stockex::book::catalog::describe<Book>());
-    std::println(m, "dataset={}", dataset);
-    std::println(m, "events={}", events.size());
-    std::println(m, "checksum={:#018x}", st.checksum);
-    std::println(m, "prefill={}", st.prefill);
-    std::println(m, "adds={}", st.adds);
-    std::println(m, "cancels={}", st.cancels);
-    std::println(m, "matches={}", st.matches);
-    std::println(m, "matches_no_fill={}", st.matchesNoFill);
-    std::println(m, "add_failures={}", st.addFail);
-    std::println(m, "cancel_failures={}", st.cancelFail);
-    std::println(m, "timer=pmc");
-    std::println(m, "unit=cycles");
-    std::println(m, "timer_resolution_cycles={}", resolution);
-    std::println(m, "timer_counts_kernel={}", pmc.kernel ? 1 : 0);
-    std::println(m, "overhead_cycles={}", overhead);
-    writeClockMeta(m, ghzBefore, ghzAfter, ov);
-    writeIpcMeta(m, "ADD", ipcAdd);
-    writeIpcMeta(m, "CANCEL", ipcCancel);
-    writeIpcMeta(m, "MATCH", ipcMatch);
-    std::println(m, "warmup_passes={}", warmup);
-    std::println(m, "mlock={}", locked ? 1 : 0);
-    std::fclose(m);
-  } else {
-    ok = false;
-  }
-
-  std::println("{} | {} events | checksum {:#018x} | timer pmc, resolution {} cycle{}{} | overhead {} cycles | "
-               "core clock {:.3f} GHz | mlock {}",
-               impl, events.size(), st.checksum, resolution, resolution == 1 ? "" : "s",
-               pmc.kernel ? "" : ", user cycles only", overhead, ghz, locked ? "yes" : "NO");
-  printOp("ADD", rec.nAdd, summarize(rec.add, rec.nAdd, overhead), ipcAdd, ghz);
-  printOp("CANCEL", rec.nCancel, summarize(rec.cancel, rec.nCancel, overhead), ipcCancel, ghz);
-  printOp("MATCH", rec.nMatch, summarize(rec.match, rec.nMatch, overhead), ipcMatch, ghz);
-  if (st.addFail || st.cancelFail)
-    std::println("  warning: {} add and {} cancel failures during replay", st.addFail,
-                 st.cancelFail);
-  return ok ? 0 : 1;
-}
-
 auto usage(const char *argv0) -> int {
   std::println(stderr,
-               "usage: {0} <dataset.bin> <book> [--out PREFIX] [--warmup N] [--cpu N] [--no-mlock]\n"
-               "                       [--timer pmc|none]\n"
-               "       {0} <file.events> <book> --real [--mode book|match] [--check-every N]\n"
-               "                       [--out PREFIX] [--warmup N] [--timer pmc|none] [--cpu N] [--no-mlock]\n"
-               "       {0} <dataset.bin> --verify [book...]\n"
+               "usage: {0} <file.events> <book> [--mode book|match] [--config small|standard|large|ipo]\n"
+               "                 [--max-orders N] [--max-levels N] [--max-offgrid N] [--check-every N]\n"
+               "                 [--out PREFIX] [--warmup N] [--timer pmc|none] [--cpu N] [--no-mlock]\n"
                "       {0} --list          (the books)",
                argv0);
   return 1;
@@ -1363,21 +1056,18 @@ int main(int argc, char **argv) {
 
   const std::string dataset = argv[1];
   const std::string impl = argv[2];
-  std::vector<std::string> verifyNames;  // --verify [book...]
-  int firstOption = 3;
-  if (impl == "--verify")
-    while (firstOption < argc && argv[firstOption][0] != '-')
-      verifyNames.emplace_back(argv[firstOption++]);
   std::string prefix = "abreplay_" + impl;
   int warmup = 1;
   int cpu = -1;
   bool doMlock = true;
   std::string timer = "pmc";
-  bool real = false;
   bool matchMode = false;
   std::size_t checkEvery = 0;
+  RunConfig config{"standard", stockex::book::BookConfig::standard()};
+  std::optional<std::size_t> maxOrders, maxLevels, maxOffGrid;
+  auto count = [](const char *s) { return static_cast<std::size_t>(std::atoll(s)); };
 
-  for (int i = firstOption; i < argc; ++i) {
+  for (int i = 3; i < argc; ++i) {
     const std::string_view a = argv[i];
     if (a == "--out" && i + 1 < argc)
       prefix = argv[++i];
@@ -1393,18 +1083,43 @@ int main(int argc, char **argv) {
         std::println(stderr, "--timer must be pmc or none (the TSC timer was removed: on Zen 5 it ticks every 10 ns)");
         return 1;
       }
-    }
-    else if (a == "--real")
-      real = true;
+    } else if (a == "--real")
+      ;  // real data is the only input now; accepted so older commands still run
     else if (a == "--mode" && i + 1 < argc) {
       const std::string_view m = argv[++i];
       if (m != "book" && m != "match")
         return usage(argv[0]);
       matchMode = m == "match";
     } else if (a == "--check-every" && i + 1 < argc)
-      checkEvery = static_cast<std::size_t>(std::atoll(argv[++i]));
+      checkEvery = count(argv[++i]);
+    else if (a == "--config" && i + 1 < argc) {
+      config.name = argv[++i];
+      auto c = namedConfig(config.name);
+      if (!c) {
+        std::println(stderr, "--config must be small, standard, large or ipo");
+        return 1;
+      }
+      config.book = *c;
+    } else if (a == "--max-orders" && i + 1 < argc)
+      maxOrders = count(argv[++i]);
+    else if (a == "--max-levels" && i + 1 < argc)
+      maxLevels = count(argv[++i]);
+    else if (a == "--max-offgrid" && i + 1 < argc)
+      maxOffGrid = count(argv[++i]);
     else
       return usage(argv[0]);
+  }
+  if (maxOrders)
+    config.book.maxOrders = *maxOrders;
+  if (maxLevels)
+    config.book.maxLevelsPerSide = *maxLevels;
+  if (maxOffGrid)
+    config.book.maxOffGridLevelsPerSide = *maxOffGrid;
+  if (maxOrders || maxLevels || maxOffGrid)
+    config.name += "+overrides";
+  if (config.book.maxOrders == 0 || config.book.maxLevelsPerSide == 0) {
+    std::println(stderr, "--max-orders and --max-levels must be at least 1");
+    return 1;
   }
 
   if (cpu >= 0) {
@@ -1439,21 +1154,10 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (real) {
-    int rc = 1;
-    if (!withBook(impl, [&]<class Book>() {
-          rc = runReal<Book>(dataset, impl, prefix, warmup, timer, matchMode, checkEvery, locked);
-        }))
-      return unknownBook(impl);
-    return rc;
-  }
-
-  const auto events = loadEvents(dataset);
-
-  if (impl == "--verify")
-    return verify(events, verifyNames);
   int rc = 1;
-  if (!withBook(impl, [&]<class Book>() { rc = runSynthetic<Book>(events, dataset, impl, prefix, warmup, timer, locked); }))
+  if (!withBook(impl, [&]<class Book>() {
+        rc = runReal<Book>(dataset, impl, prefix, warmup, timer, matchMode, checkEvery, locked, config);
+      }))
     return unknownBook(impl);
   return rc;
 }

@@ -54,7 +54,8 @@ concept OrderQueue =
 ///
 /// - find(p): the level at price p, or nullptr.
 /// - insert(stats, p, args...): a new level at p (p must not be live yet), placed in
-///   price order; nullptr when the side is full. Reports to `stats` what it did.
+///   price order, or why it could not be made (the side or its off-grid fallback is
+///   full; the side is then unchanged). Reports to `stats` what it did.
 /// - erase(level): removes a live level.
 /// - best(), next(level): the best level and the next worse one (nullptr at the end).
 template <class L>

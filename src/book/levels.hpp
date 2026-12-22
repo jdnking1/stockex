@@ -4,6 +4,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <iterator>
 #include <map>
 #include <utility>
@@ -13,6 +14,7 @@
 #include "book/node_alloc.hpp"
 #include "book/side.hpp"
 #include "book/tick_grid.hpp"
+#include "book/types.hpp"
 #include "utils/memory_pool.hpp"
 
 namespace stockex::book {
@@ -92,11 +94,15 @@ template <class Grid> struct LadderIndex {
     using Hook = typename Tree::iterator;
 
     explicit Impl(const BookConfig &cfg)
-        : bits_{Grid::kTicks}, nodes_{cfg.maxLevelsPerSide}, tree_{typename S::Compare{}, Alloc{&nodes_}} {}
+        : bits_{Grid::kTicks}, nodes_{cfg.maxOffGridLevelsPerSide}, tree_{typename S::Compare{}, Alloc{&nodes_}},
+          offGridCap_{cfg.maxOffGridLevelsPerSide} {}
     Impl(const Impl &) = delete;
     Impl &operator=(const Impl &) = delete;
 
     [[nodiscard]] static constexpr auto offGrid(Price p) noexcept -> bool { return !Grid::onGrid(p); }
+    [[nodiscard]] auto canInsert(Price p) const noexcept -> bool {
+      return Grid::onGrid(p) || tree_.size() < offGridCap_;
+    }
 
     auto insertNear(Node *n, Node *) -> void { record(n); }
 
@@ -141,6 +147,7 @@ template <class Grid> struct LadderIndex {
     TickBitmap bits_;
     NodeFreeList nodes_;
     Tree tree_;
+    std::size_t offGridCap_;
   };
 };
 
@@ -180,10 +187,14 @@ public:
 
   [[nodiscard]] auto homeSlot(Price p) const noexcept -> std::size_t { return map_.home(p); }
 
-  template <class Stats, class... A> auto insert(Stats &stats, Price p, A &&...args) noexcept -> Level * {
+  template <class Stats, class... A>
+  auto insert(Stats &stats, Price p, A &&...args) noexcept -> std::expected<Level *, BookError> {
+    if constexpr (requires { index_.canInsert(p); })
+      if (!index_.canInsert(p)) [[unlikely]]
+        return std::unexpected(BookError::OffGridCapacityExhausted);
     Node *n = pool_.alloc(S::side, p, std::forward<A>(args)...);
     if (!n) [[unlikely]]
-      return nullptr;
+      return std::unexpected(BookError::PriceLevelCapacityExhausted);
     stats.newLevel(static_cast<std::uint32_t>(size_));
     if constexpr (requires { IndexImpl::offGrid(p); })
       stats.offGrid(IndexImpl::offGrid(p));

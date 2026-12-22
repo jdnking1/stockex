@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# ab_orderbook.sh - interleaved A/B benchmark of the order book implementations.
+# ab_orderbook.sh - interleaved A/B benchmark of order books on real market data.
 #
-#   scripts/ab_orderbook.sh [options]
+#   scripts/ab_orderbook.sh -r FILES [options]
 #
 #   -a BOOK      variant A (default list-ladder)   BOOK = a name from `abReplay --list`: a book
 #   -b BOOK      variant B (default chunk128-ladder) of the catalog (queue, level structure,
 #                order index), e.g. chunk64-ladder, list-walk, chunk128-ladder-umap.
 #                Use the same book twice for an A/A noise check.
-#   -s LIST      scenarios "scenario:std_dev:events" separated by spaces
-#                (default "balanced:20:2000000" when no -r is given)
-#   -r FILES     real market data: .events files from scripts/mbo_to_events.py,
+#   -r FILES     real market data (required): .events files from scripts/mbo_to_events.py,
 #                separated by spaces. Each is first replayed once per book with full
 #                checks against the feed; the A/B rounds only start if both pass.
-#   -m MODE      for -r: match = aggressive orders go through match() and must fill
+#   -C CONFIG    the books' capacities: small, standard (default), large or ipo
+#                (scripts/mbo_data.py profile names the one a day needs; NVDA: large,
+#                an IPO day: ipo). It changes latency too (a larger order index spreads
+#                orders over more memory), so compare books at the same config.
+#   -m MODE      match = aggressive orders go through match() and must fill
 #                exactly as on the exchange (default); book = executions are applied
 #                as the exchange reported them (use if match mode diverges)
 #   -n ROUNDS    rounds per scenario (default 20); each round runs A and B once, random order
@@ -29,44 +31,43 @@
 #   -Y DIR       build directory for variant B only (default: -B). With -X/-Y the same
 #                book can be compared across two builds (compiler, flags, an older commit).
 #                Two books of one build need no -X/-Y: -a chunk128-ladder -b chunk64-ladder
-#   -D DIR       dataset cache (default datasets)
 #   -L A,B       names for the two variants in every report, e.g. -L "chunk 128,chunk 64".
 #                Default: the book names when both use the same build, else the
 #                build directory names, else both.
 #
 # Example (A/B on real data, then an A/A check):
 #   sudo bench-mode on ab
-#   scripts/ab_orderbook.sh -a chunk128-ladder -b chunk64-ladder -r "data/nvda.events" -n 10
-#   scripts/ab_orderbook.sh -a chunk64-ladder -b chunk64-ladder -r "data/nvda.events" -n 10 -o results/aa
+#   scripts/ab_orderbook.sh -a chunk128-ladder -b chunk64-ladder -r "data/aapl.events" -n 10
+#   scripts/ab_orderbook.sh -a chunk64-ladder -b chunk64-ladder -r "data/nvda.events" -C large -n 10 -o results/aa
 #   sudo bench-mode off
 set -euo pipefail
 
-A=list-ladder B=chunk128-ladder SCENARIOS="" REAL="" MODE=match ROUNDS=20 CPU_=3 WARMUP=1 PAUSE=1 LAUNCH=bench
-OUT="results/ab-$(date +%Y%m%d-%H%M%S)" BUILD=build BUILD_A="" BUILD_B="" DATA=datasets
+A=list-ladder B=chunk128-ladder REAL="" CONFIG=standard MODE=match ROUNDS=20 CPU_=3 WARMUP=1 PAUSE=1 LAUNCH=bench
+OUT="results/ab-$(date +%Y%m%d-%H%M%S)" BUILD=build BUILD_A="" BUILD_B=""
 ISO="1-7,17-23"
 
-usage() { sed -n '2,41p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 LABELS=""
-while getopts a:b:s:r:m:n:c:w:p:l:o:B:X:Y:D:L:h opt; do
+while getopts a:b:r:C:m:n:c:w:p:l:o:B:X:Y:L:h opt; do
   case $opt in
-    a) A=$OPTARG ;; b) B=$OPTARG ;; s) SCENARIOS=$OPTARG ;; r) REAL=$OPTARG ;; m) MODE=$OPTARG ;; n) ROUNDS=$OPTARG ;;
+    a) A=$OPTARG ;; b) B=$OPTARG ;; r) REAL=$OPTARG ;; C) CONFIG=$OPTARG ;; m) MODE=$OPTARG ;; n) ROUNDS=$OPTARG ;;
     c) CPU_=$OPTARG ;; w) WARMUP=$OPTARG ;; p) PAUSE=$OPTARG ;; l) LAUNCH=$OPTARG ;;
-    o) OUT=$OPTARG ;; B) BUILD=$OPTARG ;; X) BUILD_A=$OPTARG ;; Y) BUILD_B=$OPTARG ;; D) DATA=$OPTARG ;;
+    o) OUT=$OPTARG ;; B) BUILD=$OPTARG ;; X) BUILD_A=$OPTARG ;; Y) BUILD_B=$OPTARG ;;
     L) LABELS=$OPTARG ;; *) usage ;;
   esac
 done
 [[ $LAUNCH == bench || $LAUNCH == plain ]] || usage
 [[ $MODE == match || $MODE == book ]] || usage
-[[ -z $SCENARIOS && -z $REAL ]] && SCENARIOS="balanced:20:2000000"
-EXTRA=()   # extra abReplay arguments for the current dataset (--real --mode ...)
+[[ $CONFIG =~ ^(small|standard|large|ipo)$ ]] || { echo "error: -C must be small, standard, large or ipo" >&2; exit 1; }
+[[ -n $REAL ]] || { echo "error: give the market data with -r FILES" >&2; usage; }
+ARGS=(--mode "$MODE" --config "$CONFIG")   # abReplay arguments shared by every run
 
 BUILD_A=${BUILD_A:-$BUILD} BUILD_B=${BUILD_B:-$BUILD}
 REPLAY_A=$(realpath "$BUILD_A/bench/abReplay" 2>/dev/null || true)
 REPLAY_B=$(realpath "$BUILD_B/bench/abReplay" 2>/dev/null || true)
 REPLAY=$REPLAY_A
-GEN=$(realpath "$BUILD_A/bench/simulation_generator" 2>/dev/null || true)
-for x in "$REPLAY_A" "$REPLAY_B" "$GEN"; do
-  [[ -x $x ]] || { echo "error: build first: cmake --build $BUILD_A -j and $BUILD_B (missing abReplay or simulation_generator)" >&2; exit 1; }
+for x in "$REPLAY_A" "$REPLAY_B"; do
+  [[ -x $x ]] || { echo "error: build first: cmake --build $BUILD_A -j and $BUILD_B (missing abReplay)" >&2; exit 1; }
 done
 has_book() { "$1" --list 2>/dev/null | awk '{print $1}' | grep -qxF -- "$2"; }
 for v in A B; do
@@ -91,14 +92,14 @@ fi
 [[ $LABEL_A == "$LABEL_B" ]] && { LABEL_A+=" (A)"; LABEL_B+=" (B)"; }   # A/A run
 label_of() { if [[ $1 == A ]]; then echo "$LABEL_A"; else echo "$LABEL_B"; fi; }
 
-mkdir -p "$OUT" "$DATA"
-OUT=$(realpath "$OUT"); DATA=$(realpath "$DATA")
+mkdir -p "$OUT"
+OUT=$(realpath "$OUT")
 [[ $LAUNCH == bench ]] && sudo -v
 
 # ---------------------------------------------------------------- environment record
 {
-  echo "A=$A B=$B rounds=$ROUNDS cpu=$CPU_ warmup=$WARMUP timer=pmc unit=cycles launch=$LAUNCH date=$(date -Is)"
-  echo "scenarios: ${SCENARIOS:-none}   real: ${REAL:-none} (mode $MODE)"
+  echo "A=$A B=$B config=$CONFIG rounds=$ROUNDS cpu=$CPU_ warmup=$WARMUP timer=pmc unit=cycles launch=$LAUNCH date=$(date -Is)"
+  echo "real: $REAL (mode $MODE)"
   echo "git: $(git -C "$(dirname "$REPLAY")" rev-parse --short HEAD 2>/dev/null || echo n/a) $(git -C "$(dirname "$REPLAY")" status --porcelain 2>/dev/null | grep -q . && echo '(dirty)')"
   for bd in "$BUILD_A" "$BUILD_B"; do
     echo "build $bd: $(grep -E '^CMAKE_CXX_COMPILER:' "$bd/CMakeCache.txt" 2>/dev/null | cut -d= -f2) $(grep -E '^CMAKE_BUILD_TYPE:' "$bd/CMakeCache.txt" 2>/dev/null | cut -d= -f2) flags: $(grep -E '^CMAKE_CXX_FLAGS:' "$bd/CMakeCache.txt" 2>/dev/null | cut -d= -f2-)"
@@ -113,6 +114,7 @@ echo "dataset,round,variant,impl,prefix,exit,wall_s" > "$OUT/manifest.csv"
 } > "$OUT/variants.csv"
 echo "A = $LABEL_A  ($A, $BNAME_A $(build_flags "$BUILD_A"))"
 echo "B = $LABEL_B  ($B, $BNAME_B $(build_flags "$BUILD_B"))"
+echo "config $CONFIG"
 
 # ---------------------------------------------------------------- run one replay
 run_one() {   # dataset_path dataset_name round variant impl
@@ -124,10 +126,10 @@ run_one() {   # dataset_path dataset_name round variant impl
     sudo systemd-run --quiet --scope --slice=bench.slice -p AllowedCPUs="$ISO" -- \
       prlimit --memlock=unlimited:unlimited -- \
       setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups -- \
-      taskset -c "$CPU_" "$REPLAY" "$ds" "$impl" --out "$prefix" --warmup "$WARMUP" --timer pmc "${EXTRA[@]}" \
+      taskset -c "$CPU_" "$REPLAY" "$ds" "$impl" --out "$prefix" --warmup "$WARMUP" --timer pmc "${ARGS[@]}" \
       > "$prefix.log" 2>&1 || rc=$?
   else
-    taskset -c "$CPU_" "$REPLAY" "$ds" "$impl" --out "$prefix" --warmup "$WARMUP" --timer pmc "${EXTRA[@]}" \
+    taskset -c "$CPU_" "$REPLAY" "$ds" "$impl" --out "$prefix" --warmup "$WARMUP" --timer pmc "${ARGS[@]}" \
       > "$prefix.log" 2>&1 || rc=$?
   fi
   t1=$(date +%s.%N)
@@ -156,37 +158,6 @@ run_rounds() {   # dataset_path dataset_name
   done
 }
 
-# ---------------------------------------------------------------- main loop
-for spec in $SCENARIOS; do
-  IFS=: read -r scen std n <<< "$spec"
-  [[ -n $scen && -n $std && -n $n ]] || { echo "error: bad scenario spec '$spec' (want scenario:std_dev:events)" >&2; exit 1; }
-  name="simulation_${scen}_${std}_${n}"
-  ds="$DATA/$name.bin"
-  if [[ ! -f $ds ]]; then
-    echo "generating $name ..."
-    (cd "$DATA" && "$GEN" "$scen" "$std" "$n" > "$DATA/$name.gen.log")
-    # the generator formats std_dev with std::format; find what it wrote
-    [[ -f $ds ]] || ds=$(ls -t "$DATA"/simulation_"${scen}"_*_"${n}".bin | head -1)
-  fi
-  mkdir -p "$OUT/$name"
-
-  echo "verifying $A and $B against the reference book on $name ..."
-  if [[ $REPLAY_B == "$REPLAY_A" ]]; then
-    verify_cmd=("$REPLAY_A" "$ds" --verify "$A" "$B" --no-mlock)
-  else
-    verify_cmd=(sh -c '"$1" "$2" --verify "$3" --no-mlock && "$4" "$2" --verify "$5" --no-mlock' _ "$REPLAY_A" "$ds" "$A" "$REPLAY_B" "$B")
-  fi
-  if ! "${verify_cmd[@]}" > "$OUT/$name/verify.log" 2>&1; then
-    cat "$OUT/$name/verify.log" >&2
-    echo "error: a book disagrees with the reference book on $name: latency comparison would be meaningless" >&2
-    exit 2
-  fi
-  tail -1 "$OUT/$name/verify.log"
-
-  EXTRA=()
-  run_rounds "$ds" "$name"
-done
-
 # ---------------------------------------------------------------- real market data
 for ds in $REAL; do
   [[ -f $ds ]] || { echo "error: $ds not found (make it with scripts/mbo_to_events.py)" >&2; exit 1; }
@@ -198,9 +169,10 @@ for ds in $REAL; do
     if [[ $v == A ]]; then impl=$A bin=$REPLAY_A; else impl=$B bin=$REPLAY_B; fi
     [[ $v == B && $impl == "$A" && $bin == "$REPLAY_A" ]] && continue   # A/A: checked once
     log="$OUT/$name/check_${v}_${impl}.log"
-    if ! "$bin" "$ds" "$impl" --real --mode "$MODE" --timer none --check-every 1000000 --no-mlock > "$log" 2>&1; then
+    if ! "$bin" "$ds" "$impl" "${ARGS[@]}" --timer none --check-every 1000000 --no-mlock > "$log" 2>&1; then
       cat "$log" >&2
       echo "error: $impl ($bin) does not follow the feed in $MODE mode; the comparison would be meaningless" >&2
+      grep -q 'capacity exhausted' "$log" && echo "       (the day needs a larger -C config: scripts/mbo_data.py profile names it)" >&2
       [[ $MODE == match ]] && echo "       (try -m book, which applies executions as the exchange reported them)" >&2
       exit 2
     fi
@@ -208,7 +180,6 @@ for ds in $REAL; do
   done
   # how long orders live in venue ids: a property of the data, the same for every book
   grep -E '^  (order ids|order lifetime|orders living)' "$OUT/$name/check_A_${A}.log" || true
-  EXTRA=(--real --mode "$MODE")
   run_rounds "$ds" "$name"
 done
 

@@ -18,7 +18,8 @@ enum class BookError : std::uint8_t {
   UnknownOrderId,           
   OrderCapacityExhausted,   
   PriceLevelCapacityExhausted, 
-  QueueCapacityExhausted,  
+  QueueCapacityExhausted,
+  OffGridCapacityExhausted,
 };
 
 struct Fill {

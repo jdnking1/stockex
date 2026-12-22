@@ -45,6 +45,7 @@ TYPED_TEST(DifferentialTest, SameOutcomesAsTheReferenceBook) {
   BookConfig cfg;
   cfg.maxOrders = 100'000;
   cfg.maxLevelsPerSide = 16'384;
+  cfg.maxOffGridLevelsPerSide = 16'384;
   cfg.maxMatchEvents = 8;  
   ReferenceBook ref{cfg};
   auto book = std::make_unique<TypeParam>(cfg);

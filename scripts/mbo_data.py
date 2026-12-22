@@ -32,13 +32,16 @@ PRICE_SCALE = 1_000_000_000          # Databento prices are int64 in units of 1e
 F_SNAPSHOT = 1 << 5
 F_LAST = 1 << 7
 
-# stockex limits (BookConfig defaults, src/book/config.hpp; basic_types.hpp); the
-# profile reports whether a day fits them. A BookConfig can raise them per book.
-ENGINE_LIMITS = {
-    "max_price_levels_per_side": 32768,  # BookConfig::maxLevelsPerSide
-    "max_live_orders": 2_000_000,        # BookConfig::maxOrders
-    "max_quantity": (1 << 32) - 1,   # Quantity = uint32
-}
+# The named BookConfigs (src/book/config.hpp): (name, maxOrders, maxLevelsPerSide).
+# The profile names the smallest one that holds the day with HEADROOM to spare.
+BOOK_CONFIGS = [
+    ("small", 65_536, 4_096),
+    ("standard", 262_144, 16_384),
+    ("large", 1_048_576, 32_768),
+    ("ipo", 2_097_152, 32_768),
+]
+HEADROOM = 2
+MAX_QUANTITY = (1 << 32) - 1    # Quantity = uint32
 
 
 def client():
@@ -279,7 +282,6 @@ class Profile:
         secs = sorted(self.per_second.values())
         busiest_ms = max(self.per_ms.values()) if self.per_ms else 0
         p = lambda q: secs[min(len(secs) - 1, int(q * len(secs)))] if secs else 0  # noqa: E731
-        lim = ENGINE_LIMITS
         span = (self.price_max - self.price_min) // self.tick_units if self.price_min is not None else 0
         r = {
             "records": total,
@@ -311,14 +313,21 @@ class Profile:
                          "size_up": self.modifies_size_up, "unknown_order": self.unknown_modifies},
             "duplicate_adds": self.duplicate_adds,
         }
+        levels = max(self.max_levels_side.values())
+        config = next((c for c in BOOK_CONFIGS
+                       if self.max_live_orders * HEADROOM <= c[1] and levels * HEADROOM <= c[2]), None)
         fits = {
-            f"price levels per side <= {lim['max_price_levels_per_side']:,} (BookConfig::maxLevelsPerSide)":
-                max(self.max_levels_side.values()) <= lim["max_price_levels_per_side"],
-            f"live orders <= {lim['max_live_orders']:,} (BookConfig::maxOrders)":
-                self.max_live_orders <= lim["max_live_orders"],
-            f"sizes <= {lim['max_quantity']:,} (uint32)": self.max_size <= lim["max_quantity"],
+            f"sizes <= {MAX_QUANTITY:,} (uint32)": self.max_size <= MAX_QUANTITY,
             "prices: int64 in 1e-9 units, any value fits": True,
         }
+        if config:
+            name, orders, per_side = config
+            fits[f"book config: {name} (live orders {self.max_live_orders:,} of {orders:,}, "
+                 f"levels per side {levels:,} of {per_side:,}, {HEADROOM}x headroom)"] = True
+        else:
+            fits[f"book config: none with {HEADROOM}x headroom (live orders {self.max_live_orders:,}, "
+                 f"levels per side {levels:,}): set BookConfig limits by hand"] = False
+        r["book_config"] = config[0] if config else None
         r["fits_current_engine"] = fits
         return r
 
@@ -353,7 +362,7 @@ def cmd_profile(args):
     out.write_text(json.dumps(r, indent=2))
     w = max(len(k) for k in r)
     for k, v in r.items():
-        if k == "fits_current_engine":
+        if k in ("fits_current_engine", "book_config"):
             continue
         print(f"  {k:<{w}}  {v}")
     print("\n  fits the current engine:")

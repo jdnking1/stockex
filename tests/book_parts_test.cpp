@@ -210,6 +210,8 @@ struct FakeLevel {
   FakeLevel(models::Side s, Price p, FakeQueueCtx &) noexcept : side_{s}, price_{p} {}
 };
 
+template <class S> auto S_better(Price a, Price b) -> bool { return S::better(a, b); }
+
 template <class Policy, class S> struct LevelCase {
   using Levels = typename Policy::template Side<S, FakeLevel>;
   using Side = S;
@@ -233,6 +235,7 @@ TYPED_TEST(LevelsTest, MatchesASetModel) {
   using S = typename TypeParam::Side;
   BookConfig cfg;
   cfg.maxLevelsPerSide = 3'000;
+  cfg.maxOffGridLevelsPerSide = 3'000;
   FakeQueueCtx ctx;
   NoStats stats;
   auto levels = std::make_unique<typename TypeParam::Levels>(cfg);
@@ -255,8 +258,9 @@ TYPED_TEST(LevelsTest, MatchesASetModel) {
         ASSERT_NE(levels->find(p), nullptr);
         continue;
       }
-      auto *l = levels->insert(stats, p, ctx);
-      ASSERT_NE(l, nullptr);
+      auto made = levels->insert(stats, p, ctx);
+      ASSERT_TRUE(made.has_value());
+      auto *l = *made;
       ASSERT_EQ(l->price_, p);
       ASSERT_EQ(l->side_, S::side);
       model.insert(p);
@@ -287,17 +291,50 @@ TYPED_TEST(LevelsTest, MatchesASetModel) {
 TYPED_TEST(LevelsTest, FullSideRefusesAndRecycles) {
   BookConfig cfg;
   cfg.maxLevelsPerSide = 64;
+  cfg.maxOffGridLevelsPerSide = 64;
   FakeQueueCtx ctx;
   NoStats stats;
   typename TypeParam::Levels levels{cfg};
   for (int round = 0; round < 3; ++round) {
     for (int i = 0; i < 64; ++i)
-      ASSERT_NE(levels.insert(stats, Price{i} * 10'000'000 + round, ctx), nullptr);
-    EXPECT_EQ(levels.insert(stats, Price{-1}, ctx), nullptr);
+      ASSERT_TRUE(levels.insert(stats, Price{i} * 10'000'000 + round, ctx).has_value());
+    auto full = levels.insert(stats, Price{100'000}, ctx);  // $0.0001: on every grid
+    ASSERT_FALSE(full.has_value());
+    EXPECT_EQ(full.error(), BookError::PriceLevelCapacityExhausted);
     while (levels.best())
       levels.erase(levels.best());
     EXPECT_EQ(levels.size(), 0u);
   }
+}
+
+// Ladder only: off-grid levels have their own limit, checked before the side changes.
+TYPED_TEST(LevelsTest, OffGridLimit) {
+  using Levels = typename TypeParam::Levels;
+  BookConfig cfg;
+  cfg.maxLevelsPerSide = 64;
+  cfg.maxOffGridLevelsPerSide = 3;
+  FakeQueueCtx ctx;
+  NoStats stats;
+  Levels levels{cfg};
+  const Price offGrid[] = {10'005'000'000, 20'005'000'000, 30'005'000'000, 40'005'000'000};  // half cents
+  for (int i = 0; i < 3; ++i)
+    ASSERT_TRUE(levels.insert(stats, offGrid[i], ctx).has_value());
+  auto fourth = levels.insert(stats, offGrid[3], ctx);
+  if constexpr (requires { Levels::IndexImpl::offGrid(Price{}); }) {
+    ASSERT_FALSE(fourth.has_value());
+    EXPECT_EQ(fourth.error(), BookError::OffGridCapacityExhausted);
+    EXPECT_EQ(levels.size(), 3u);
+    EXPECT_EQ(levels.find(offGrid[3]), nullptr);
+    ASSERT_TRUE(levels.insert(stats, Price{500'000'000}, ctx).has_value()) << "on-grid prices still fit";  // $0.50: on every grid
+    levels.erase(levels.find(offGrid[1]));
+    ASSERT_TRUE(levels.insert(stats, offGrid[3], ctx).has_value()) << "a freed off-grid slot is reused";
+  } else {
+    ASSERT_TRUE(fourth.has_value()) << "only the ladder limits off-grid levels";
+  }
+  std::vector<Price> got;
+  for (auto *l = levels.best(); l; l = levels.next(l))
+    got.push_back(l->price_);
+  EXPECT_TRUE(std::is_sorted(got.begin(), got.end(), [](Price a, Price b) { return S_better<typename TypeParam::Side>(a, b); }));
 }
 
 // ================================================================ tick grid

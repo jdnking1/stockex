@@ -145,9 +145,10 @@ private:
 
     Level *level = levels.find(price);
     if (!level) {
-      level = levels.insert(stats_, price, queues_);
-      if (!level) [[unlikely]]
-        return std::unexpected(BookError::PriceLevelCapacityExhausted);
+      auto made = levels.insert(stats_, price, queues_);
+      if (!made) [[unlikely]]
+        return std::unexpected(made.error());
+      level = *made;
     }
 
     const auto handle = level->orders_.push({id, quantity});

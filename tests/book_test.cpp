@@ -33,6 +33,7 @@ auto smallConfig() -> BookConfig {
   BookConfig c;
   c.maxOrders = 20'000;
   c.maxLevelsPerSide = 2'048;
+  c.maxOffGridLevelsPerSide = 2'048;  // the level-order tests use many off-grid prices
   return c;
 }
 
@@ -359,6 +360,38 @@ TYPED_TEST(BookTest, QueuePoolExhaustionLeavesNoEmptyLevel) {
   EXPECT_EQ(tiny.liveOrders(), added);
 }
 
+// The add is refused before anything changes, the side's other levels and the other
+// side are unaffected, and the space comes back when an off-grid level goes.
+TYPED_TEST(BookTest, OffGridCapacity) {
+  BookConfig c = smallConfig();
+  c.maxOffGridLevelsPerSide = 2;
+  TypeParam book(c);
+  const Price halfCents[] = {usd(10.005), usd(10.015), usd(10.025)};
+  ASSERT_TRUE(book.addOrder(1, BUY, halfCents[0], 1).has_value());
+  ASSERT_TRUE(book.addOrder(2, BUY, halfCents[1], 1).has_value());
+  ASSERT_TRUE(book.addOrder(3, BUY, halfCents[1], 1).has_value()) << "an existing off-grid level takes more orders";
+  auto third = book.addOrder(4, BUY, halfCents[2], 1);
+  if constexpr (TypeParam::LevelPolicy::kLadder) {
+    ASSERT_FALSE(third.has_value());
+    EXPECT_EQ(third.error(), BookError::OffGridCapacityExhausted);
+    EXPECT_FALSE(book.lookupOrder(4).has_value());
+    EXPECT_EQ(book.getPriceLevel(BUY, halfCents[2]), nullptr);
+    EXPECT_EQ(book.bids().size(), 2u);
+    EXPECT_EQ(book.liveOrders(), 3u);
+    EXPECT_TRUE(book.addOrder(5, BUY, usd(10.00), 1).has_value()) << "on-grid prices still fit";
+    EXPECT_TRUE(book.addOrder(6, SELL, usd(11.005), 1).has_value()) << "the limit is per side";
+    ASSERT_TRUE(book.removeOrder(1).has_value());
+    EXPECT_TRUE(book.addOrder(4, BUY, halfCents[2], 1).has_value()) << "a freed off-grid slot is reused";
+    auto m = book.match(SELL, usd(10.00), 10);
+    ASSERT_EQ(m.fills_.size(), 4u);
+    EXPECT_EQ(m.fills_[0].price_, halfCents[2]);
+    EXPECT_EQ(m.fills_[1].price_, halfCents[1]);
+    EXPECT_EQ(m.fills_[3].price_, usd(10.00));
+  } else {
+    EXPECT_TRUE(third.has_value()) << "only ladder books limit off-grid levels";
+  }
+}
+
 // ---------------------------------------------------------------- reduce
 
 TYPED_TEST(BookTest, ReduceKeepsQueuePriority) {
@@ -638,6 +671,20 @@ TYPED_TEST(BookTest, LevelStatsDescribeTheLastAdd) {
       EXPECT_EQ(s.better, 9u);
     }
   }  // books without stats: nothing to check
+}
+
+TEST(BookConfigTest, NamedConfigs) {
+  static_assert(BookConfig::standard().maxOrders == BookConfig{}.maxOrders);
+  constexpr BookConfig tiers[] = {BookConfig::small(), BookConfig::standard(), BookConfig::large(), BookConfig::ipo()};
+  for (std::size_t i = 1; i < std::size(tiers); ++i) {
+    EXPECT_GE(tiers[i].maxOrders, tiers[i - 1].maxOrders);
+    EXPECT_GE(tiers[i].maxLevelsPerSide, tiers[i - 1].maxLevelsPerSide);
+  }
+  for (const BookConfig &c : {BookConfig::small(), BookConfig::standard()}) {
+    auto book = std::make_unique<catalog::DefaultBook>(c);
+    ASSERT_TRUE(book->addOrder(1, SELL, usd(100.0), 5).has_value());
+    EXPECT_EQ(book->match(BUY, usd(100.0), 5).fills_.size(), 1u);
+  }
 }
 
 } // namespace
