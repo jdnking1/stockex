@@ -31,6 +31,11 @@
 #   -Y DIR       build directory for variant B only (default: -B). With -X/-Y the same
 #                book can be compared across two builds (compiler, flags, an older commit).
 #                Two books of one build need no -X/-Y: -a chunk128-ladder -b chunk64-ladder
+#   -e LIST      also count cache misses, page walks and mispredicted branches in every
+#                operation (Zen 5): up to 4 of l2,l3,ram,walk,brn, or `why` = l3,ram,walk,brn.
+#                The report then shows them for the fast, typical and slowest operations.
+#   -E ARGS      extra abReplay arguments for variant B only, e.g. -E --disturb with the
+#                same book twice: what the replay's old bookkeeping cost
 #   -L A,B       names for the two variants in every report, e.g. -L "chunk 128,chunk 64".
 #                Default: the book names when both use the same build, else the
 #                build directory names, else both.
@@ -46,14 +51,14 @@ A=list-ladder B=chunk128-ladder REAL="" CONFIG=standard MODE=match ROUNDS=20 CPU
 OUT="results/ab-$(date +%Y%m%d-%H%M%S)" BUILD=build BUILD_A="" BUILD_B=""
 ISO="1-7,17-23"
 
-usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
-LABELS=""
-while getopts a:b:r:C:m:n:c:w:p:l:o:B:X:Y:L:h opt; do
+usage() { sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+LABELS="" EXTRA_B="" EVENTS=""
+while getopts a:b:r:C:m:n:c:w:p:l:o:B:X:Y:e:E:L:h opt; do
   case $opt in
     a) A=$OPTARG ;; b) B=$OPTARG ;; r) REAL=$OPTARG ;; C) CONFIG=$OPTARG ;; m) MODE=$OPTARG ;; n) ROUNDS=$OPTARG ;;
     c) CPU_=$OPTARG ;; w) WARMUP=$OPTARG ;; p) PAUSE=$OPTARG ;; l) LAUNCH=$OPTARG ;;
     o) OUT=$OPTARG ;; B) BUILD=$OPTARG ;; X) BUILD_A=$OPTARG ;; Y) BUILD_B=$OPTARG ;;
-    L) LABELS=$OPTARG ;; *) usage ;;
+    e) EVENTS=$OPTARG ;; E) EXTRA_B=$OPTARG ;; L) LABELS=$OPTARG ;; *) usage ;;
   esac
 done
 [[ $LAUNCH == bench || $LAUNCH == plain ]] || usage
@@ -61,6 +66,8 @@ done
 [[ $CONFIG =~ ^(small|standard|large|ipo)$ ]] || { echo "error: -C must be small, standard, large or ipo" >&2; exit 1; }
 [[ -n $REAL ]] || { echo "error: give the market data with -r FILES" >&2; usage; }
 ARGS=(--mode "$MODE" --config "$CONFIG")   # abReplay arguments shared by every run
+[[ -n $EVENTS ]] && ARGS+=(--events "$EVENTS")
+read -ra ARGS_B <<< "$EXTRA_B"             # and those of variant B alone
 
 BUILD_A=${BUILD_A:-$BUILD} BUILD_B=${BUILD_B:-$BUILD}
 REPLAY_A=$(realpath "$BUILD_A/bench/abReplay" 2>/dev/null || true)
@@ -89,6 +96,7 @@ else
   LABEL_A="$A $BNAME_A" LABEL_B="$B $BNAME_B"
 fi
 [[ -n $LABEL_A && -n $LABEL_B ]] || { echo "error: empty variant name" >&2; exit 1; }
+[[ -n $EXTRA_B && -z $LABELS ]] && LABEL_B+=" $EXTRA_B"
 [[ $LABEL_A == "$LABEL_B" ]] && { LABEL_A+=" (A)"; LABEL_B+=" (B)"; }   # A/A run
 label_of() { if [[ $1 == A ]]; then echo "$LABEL_A"; else echo "$LABEL_B"; fi; }
 
@@ -114,22 +122,22 @@ echo "dataset,round,variant,impl,prefix,exit,wall_s" > "$OUT/manifest.csv"
 } > "$OUT/variants.csv"
 echo "A = $LABEL_A  ($A, $BNAME_A $(build_flags "$BUILD_A"))"
 echo "B = $LABEL_B  ($B, $BNAME_B $(build_flags "$BUILD_B"))"
-echo "config $CONFIG"
+echo "config $CONFIG${EXTRA_B:+   (B only: $EXTRA_B)}"
 
 # ---------------------------------------------------------------- run one replay
 run_one() {   # dataset_path dataset_name round variant impl
-  local ds=$1 name=$2 r=$3 v=$4 impl=$5 prefix t0 t1 rc=0 REPLAY
-  if [[ $v == A ]]; then REPLAY=$REPLAY_A; else REPLAY=$REPLAY_B; fi
+  local ds=$1 name=$2 r=$3 v=$4 impl=$5 prefix t0 t1 rc=0 REPLAY args=("${ARGS[@]}")
+  if [[ $v == A ]]; then REPLAY=$REPLAY_A; else REPLAY=$REPLAY_B; args+=("${ARGS_B[@]}"); fi
   prefix="$OUT/$name/$(printf '%03d' "$r")_${v}_${impl}"
   t0=$(date +%s.%N)
   if [[ $LAUNCH == bench ]]; then
     sudo systemd-run --quiet --scope --slice=bench.slice -p AllowedCPUs="$ISO" -- \
       prlimit --memlock=unlimited:unlimited -- \
       setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups -- \
-      taskset -c "$CPU_" "$REPLAY" "$ds" "$impl" --out "$prefix" --warmup "$WARMUP" --timer pmc "${ARGS[@]}" \
+      taskset -c "$CPU_" "$REPLAY" "$ds" "$impl" --out "$prefix" --warmup "$WARMUP" --timer pmc "${args[@]}" \
       > "$prefix.log" 2>&1 || rc=$?
   else
-    taskset -c "$CPU_" "$REPLAY" "$ds" "$impl" --out "$prefix" --warmup "$WARMUP" --timer pmc "${ARGS[@]}" \
+    taskset -c "$CPU_" "$REPLAY" "$ds" "$impl" --out "$prefix" --warmup "$WARMUP" --timer pmc "${args[@]}" \
       > "$prefix.log" 2>&1 || rc=$?
   fi
   t1=$(date +%s.%N)
@@ -167,9 +175,10 @@ for ds in $REAL; do
   echo "checking $(label_of A) and $(label_of B) against the feed on $name ..."
   for v in A B; do
     if [[ $v == A ]]; then impl=$A bin=$REPLAY_A; else impl=$B bin=$REPLAY_B; fi
-    [[ $v == B && $impl == "$A" && $bin == "$REPLAY_A" ]] && continue   # A/A: checked once
+    [[ $v == B && $impl == "$A" && $bin == "$REPLAY_A" && -z $EXTRA_B ]] && continue   # A/A: checked once
+    args=("${ARGS[@]}"); [[ $v == B ]] && args+=("${ARGS_B[@]}")
     log="$OUT/$name/check_${v}_${impl}.log"
-    if ! "$bin" "$ds" "$impl" "${ARGS[@]}" --timer none --check-every 1000000 --no-mlock > "$log" 2>&1; then
+    if ! "$bin" "$ds" "$impl" "${args[@]}" --timer none --check-every 1000000 --no-mlock > "$log" 2>&1; then
       cat "$log" >&2
       echo "error: $impl ($bin) does not follow the feed in $MODE mode; the comparison would be meaningless" >&2
       grep -q 'capacity exhausted' "$log" && echo "       (the day needs a larger -C config: scripts/mbo_data.py profile names it)" >&2

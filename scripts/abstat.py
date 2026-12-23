@@ -50,6 +50,34 @@ METRICS = (("mean", None), ("p50", 50), ("p90", 90), ("p99", 99),
            ("p99.9", 99.9), ("p99.99", 99.99), ("max", 100))
 
 
+BANDS = ("p0-p50", "p50-p90", "p90-p99", "p99-p99.9", "p99.9+")
+EVENT_TITLE = {"l2": "from L2", "l3": "from L3", "ram": "from RAM", "walk": "page walks", "brn": "mispredicts"}
+
+
+def print_bands(op, prefixes, label):
+    """What happened inside the ops of each latency band (abReplay --events), median over runs."""
+    metas = [m for m in (read_meta(p + ".meta") for p in prefixes) if m.get("events_counted")]
+    if not metas or len({m["events_counted"] for m in metas}) > 1:
+        return
+    events = metas[0]["events_counted"].split(",")
+    rows = {}
+    for b in BANDS:
+        runs = [[float(x) for x in m[f"band.{op}.{b}"].split(",")] for m in metas if f"band.{op}.{b}" in m]
+        runs = [r for r in runs if r[0] > 0]
+        if runs:
+            rows[b] = np.median(np.array(runs), axis=0)
+    ops = sum(r[0] for r in rows.values())
+    time = sum(r[0] * r[1] for r in rows.values())
+    if not ops or not time:
+        return
+    print(f"   inside {label}: per op, and (% of the ops with at least one)")
+    print(f"     {'latency band':<12} {'ops':>7} {'time':>7} {'cycles':>8} {'ins':>7}"
+          + "".join(f" {EVENT_TITLE.get(e, e):>15}" for e in events))
+    for b, r in rows.items():
+        cells = "".join(f" {f'{r[3 + 2 * k]:.2f} ({r[4 + 2 * k] * 100:3.0f}%)':>15}" for k in range(len(events)))
+        print(f"     {b:<12} {r[0] / ops * 100:6.1f}% {r[0] * r[1] / time * 100:6.1f}% {fmt_cycles(r[1]):>8} {r[2]:7.0f}{cells}")
+
+
 def read_meta(path):
     meta = {}
     try:
@@ -398,6 +426,9 @@ def main():
             cfgs = sorted({read_meta(p + ".meta").get("config", "") for p in prefixes} - {""})
             if cfgs:
                 what.append(f"config {'/'.join(cfgs)}")
+            replays = {read_meta(p + ".meta").get("replay", "with order table") for p in prefixes}
+            if replays != {"book only"}:
+                what.append(f"replay {'/'.join(sorted(replays))}")
             clock = f", core {clocks[v]:.3f} GHz" if clocks[v] else ""
             print(f"    {v} = {i['label']:<{max(len(na), len(nb))}}   {', '.join(what)}   ({len(prefixes)} runs{clock})")
         if len(units) > 1:
@@ -492,6 +523,8 @@ def main():
                     a = np.array([m[key] for m in per["A"]])
                     b = np.array([m[key] for m in per["B"]])
                     compare(op, kind, name, None, a, b, n_run)
+            print_bands(op, pa, na)
+            print_bands(op, pb, nb)
 
             if args.plot:
                 plot_data[op] = {"curves": curves, "per": per,

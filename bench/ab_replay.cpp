@@ -1,8 +1,10 @@
 // ab_replay.cpp - A/B replay benchmark of order books on real market data.
 //
 // Replays a day of Nasdaq TotalView (scripts/mbo_to_events.py) on one book of the
-// catalog (src/book/catalog.hpp), checks the book against the feed, and times every
-// operation. Order ids are the venue's order references (an exchange-wide sequence, so
+// catalog (src/book/catalog.hpp) in two separate steps: a checked pass, never timed,
+// compares the book with the feed after every event; then timed passes make the same
+// calls on a new book with nothing else in the loop, and must get the same answers.
+// Order ids are the venue's order references (an exchange-wide sequence, so
 // each book sees a sparse subset). Pinning is left to the launcher (bench /
 // ab_orderbook.sh) unless --cpu is given.
 //
@@ -11,7 +13,8 @@
 //
 //   abReplay <file.events> <book> [--mode book|match] [--config NAME] [--max-orders N]
 //            [--max-levels N] [--max-offgrid N] [--check-every N] [--out PREFIX]
-//            [--warmup N] [--timer pmc|none] [--cpu N] [--no-mlock]
+//            [--warmup N] [--timer pmc|none] [--events LIST] [--disturb]
+//            [--cpu N] [--no-mlock]
 //     writes PREFIX_<OP>.u32 (uint32 core cycles per operation, little endian, timer
 //     read overhead subtracted) and PREFIX.meta (key=value): per operation type,
 //     instructions per op and IPC (all ops, and the slowest 1%), and the core clock
@@ -24,7 +27,13 @@
 //                1-cycle resolution. Counts kernel cycles too when
 //                perf_event_paranoid <= 1, otherwise user cycles only.
 //   --timer none no per-operation timing: for `perf record`, or to check a book against
-//                the feed. Prints the wall time per replay pass; writes no latency files.
+//                the feed. Prints the wall time of the last pass; writes no latency files.
+//   --events L   also count cache, TLB and branch events in every operation (Zen 5 only), up
+//                to 4 of l2,l3,ram,walk,brn (or `why` = l3,ram,walk,brn), and report them for
+//                the fast, typical and slowest operations. Read outside the timed cycles.
+//   --disturb    during the timed pass, also keep a table of every live order, as this
+//                tool did before the checks had their own pass: shows how much that
+//                extra cache use changed the results.
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -131,9 +140,31 @@ uint64_t gPmcMask = ~0ull;    // counter width mask (48 bits on Zen)
 uint32_t gInsIndex = 0;       // hardware counter number of the instruction counter
 uint64_t gInsMask = ~0ull;
 
+// The optional events (--events), on the counters the first two leave free. Codes from the
+// kernel's tables (tools/perf/pmu-events/arch/x86/amdzen5): event | umask << 8.
+struct EventDef {
+  std::string_view name;
+  uint64_t code;
+  std::string_view what;
+};
+constexpr std::array kEventDefs{
+    EventDef{"l2", 0x0143, "lines loaded from L2"},
+    EventDef{"l3", 0x0243, "lines loaded from L3"},
+    EventDef{"ram", 0x4843, "lines loaded from RAM"},
+    EventDef{"walk", 0xf045, "page walks (missed both data TLBs)"},
+    EventDef{"brn", 0x00c3, "mispredicted branches"},
+};
+constexpr std::size_t kMaxEvents = 4;
+std::size_t gEventCount = 0;
+std::array<uint32_t, kMaxEvents> gEventIndex{};
+std::array<uint64_t, kMaxEvents> gEventMask{};
+
 struct PmcReading {
   uint64_t cycles;
   uint64_t instructions;
+};
+struct PmcEventReading : PmcReading {
+  std::array<uint64_t, kMaxEvents> events;
 };
 
 // The cycle reads sit innermost (instructions read first at start, last at stop), so
@@ -141,14 +172,14 @@ struct PmcReading {
 // reads themselves retire are constant and subtracted like the cycle overhead.
 struct PmcTimer {
   using Reading = PmcReading;
-  static auto start() noexcept -> Reading {
+  [[gnu::always_inline]] static auto start() noexcept -> Reading {
     _mm_lfence();
     const uint64_t i = __rdpmc(static_cast<int>(gInsIndex));
     const uint64_t c = __rdpmc(static_cast<int>(gPmcIndex));
     _mm_lfence();
     return {c, i};
   }
-  static auto stop() noexcept -> Reading {
+  [[gnu::always_inline]] static auto stop() noexcept -> Reading {
     _mm_lfence();
     const uint64_t c = __rdpmc(static_cast<int>(gPmcIndex));
     const uint64_t i = __rdpmc(static_cast<int>(gInsIndex));
@@ -167,6 +198,35 @@ struct PmcTimer {
   }
 };
 
+// PmcTimer plus the events, read outside the cycle and instruction reads. The mfence waits
+// for the writes the replay made since the last operation: still in flight, their cache
+// misses would be counted as the book's.
+struct PmcEventTimer : PmcTimer {
+  using Reading = PmcEventReading;
+  [[gnu::always_inline]] static auto readEvents(Reading &r) noexcept -> void {
+    for (std::size_t k = 0; k < gEventCount; ++k)
+      r.events[k] = __rdpmc(static_cast<int>(gEventIndex[k]));
+  }
+  [[gnu::always_inline]] static auto start() noexcept -> Reading {
+    Reading r;
+    _mm_mfence();
+    _mm_lfence();
+    readEvents(r);
+    static_cast<PmcReading &>(r) = PmcTimer::start();
+    return r;
+  }
+  [[gnu::always_inline]] static auto stop() noexcept -> Reading {
+    Reading r;
+    static_cast<PmcReading &>(r) = PmcTimer::stop();
+    readEvents(r);
+    _mm_lfence();
+    return r;
+  }
+  static auto event(const Reading &a, const Reading &b, std::size_t k) noexcept -> uint64_t {
+    return (b.events[k] - a.events[k]) & gEventMask[k];
+  }
+};
+
 // No timing at all: every call folds away, the replay runs only order book code.
 struct NullTimer {
   using Reading = uint64_t;
@@ -177,15 +237,15 @@ struct NullTimer {
 };
 
 struct PmcSetup {
-  int fd{-1};
-  perf_event_mmap_page *page{nullptr};     // cycles
-  int insFd{-1};
-  perf_event_mmap_page *insPage{nullptr};  // instructions
+  std::vector<perf_event_mmap_page *> pages;  // cycles, instructions, then the events
   bool kernel{false};
   std::string error;
-  // Both counters must keep their hardware slot for the whole run.
-  [[nodiscard]] auto slots() const noexcept -> std::pair<uint32_t, uint32_t> {
-    return {page->index, insPage->index};
+  // Every counter must keep its hardware slot for the whole run.
+  [[nodiscard]] auto slots() const -> std::vector<uint32_t> {
+    std::vector<uint32_t> v;
+    for (const auto *p : pages)
+      v.push_back(p->index);
+    return v;
   }
 };
 
@@ -200,70 +260,80 @@ auto counterMask(const perf_event_mmap_page *p) noexcept -> uint64_t {
   return p->pmc_width ? (p->pmc_width >= 64 ? ~0ull : (1ull << p->pmc_width) - 1) : ~0ull;
 }
 
-// Opens a cycles counter and a retired-instructions counter (one group, so they are
-// always scheduled together) on this thread and enables rdpmc on them. Tries to count
-// kernel cycles too (needs perf_event_paranoid <= 1), else user cycles only.
-auto openPmc() -> PmcSetup {
+// Opens the cycles and retired-instructions counters, then the requested events, as one
+// group (always scheduled together) on this thread, and enables rdpmc on them. Tries to
+// count kernel events too (needs perf_event_paranoid <= 1), else user only.
+auto openPmc(const std::vector<EventDef> &events) -> PmcSetup {
   PmcSetup s;
-  for (const bool kernel : {true, false}) {
+  int leader = -1;
+  auto open = [&](uint32_t type, uint64_t code) {
     perf_event_attr a{};
-    a.type = PERF_TYPE_HARDWARE;
+    a.type = type;
     a.size = sizeof(a);
-    a.config = PERF_COUNT_HW_CPU_CYCLES;
-    a.exclude_kernel = kernel ? 0 : 1;
+    a.config = code;
+    a.exclude_kernel = s.kernel ? 0 : 1;
     a.exclude_hv = 1;
-    a.pinned = 1;  // never multiplexed away: the counter index stays valid
-    s.fd = static_cast<int>(syscall(SYS_perf_event_open, &a, 0, -1, -1, 0));
-    if (s.fd >= 0) {
-      s.kernel = kernel;
-      break;
+    a.pinned = leader < 0 ? 1 : 0;  // never multiplexed away: the counter index stays valid
+    return static_cast<int>(syscall(SYS_perf_event_open, &a, 0, -1, leader, 0));
+  };
+  auto map = [&](int fd) {
+    void *p = mmap(nullptr, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) {
+      s.error = std::format("mmap of a perf page failed: {}", std::strerror(errno));
+      return false;
     }
+    s.pages.push_back(static_cast<perf_event_mmap_page *>(p));
+    return true;
+  };
+
+  for (const bool kernel : {true, false}) {
+    s.kernel = kernel;
+    if (leader = open(PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES); leader >= 0)
+      break;
   }
-  if (s.fd < 0) {
+  if (leader < 0) {
     const int err = errno;
     s.error = std::format("perf_event_open failed: {} ({})", std::strerror(err),
                           err == ENOENT || err == EOPNOTSUPP ? "no hardware cycle counter: virtual machine?"
                                                              : "check kernel.perf_event_paranoid");
     return s;
   }
-  void *p = mmap(nullptr, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ,
-                 MAP_SHARED, s.fd, 0);
-  if (p == MAP_FAILED) {
-    s.error = std::format("mmap of the perf page failed: {}", std::strerror(errno));
+  if (!map(leader))
     return s;
-  }
-  s.page = static_cast<perf_event_mmap_page *>(p);
-  if (!s.page->cap_user_rdpmc || s.page->index == 0) {
+  if (!s.pages[0]->cap_user_rdpmc || s.pages[0]->index == 0) {
     s.error = "rdpmc not allowed (check /sys/bus/event_source/devices/cpu/rdpmc, should be 1 or 2)";
     return s;
   }
-  gPmcIndex = s.page->index - 1;
-  gPmcMask = counterMask(s.page);
+  auto add = [&](std::string_view name, uint32_t type, uint64_t code) {
+    const int fd = open(type, code);
+    if (fd < 0) {
+      s.error = std::format("{} counter unavailable: {}", name, std::strerror(errno));
+      return false;
+    }
+    return map(fd);
+  };
+  if (!add("instructions", PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS))
+    return s;
+  for (const auto &e : events)
+    if (!add(e.name, PERF_TYPE_RAW, e.code))
+      return s;
 
-  perf_event_attr a{};
-  a.type = PERF_TYPE_HARDWARE;
-  a.size = sizeof(a);
-  a.config = PERF_COUNT_HW_INSTRUCTIONS;
-  a.exclude_kernel = s.kernel ? 0 : 1;
-  a.exclude_hv = 1;
-  s.insFd = static_cast<int>(syscall(SYS_perf_event_open, &a, 0, -1, s.fd, 0));  // in the cycles group
-  if (s.insFd < 0) {
-    s.error = std::format("instructions counter unavailable: {}", std::strerror(errno));
-    return s;
+  // Only now: adding a counter to the group may move the others.
+  for (const auto *p : s.pages)
+    if (p->index == 0) {
+      s.error = std::format("{} counters do not fit at once (is something else using them: nmi_watchdog, perf?)",
+                            s.pages.size());
+      return s;
+    }
+  gPmcIndex = s.pages[0]->index - 1;
+  gPmcMask = counterMask(s.pages[0]);
+  gInsIndex = s.pages[1]->index - 1;
+  gInsMask = counterMask(s.pages[1]);
+  gEventCount = events.size();
+  for (std::size_t k = 0; k < gEventCount; ++k) {
+    gEventIndex[k] = s.pages[2 + k]->index - 1;
+    gEventMask[k] = counterMask(s.pages[2 + k]);
   }
-  void *q = mmap(nullptr, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ,
-                 MAP_SHARED, s.insFd, 0);
-  if (q == MAP_FAILED) {
-    s.error = std::format("mmap of the instructions perf page failed: {}", std::strerror(errno));
-    return s;
-  }
-  s.insPage = static_cast<perf_event_mmap_page *>(q);
-  if (!s.insPage->cap_user_rdpmc || s.insPage->index == 0) {
-    s.error = "rdpmc not allowed on the instructions counter (not enough free counters? nmi_watchdog?)";
-    return s;
-  }
-  gInsIndex = s.insPage->index - 1;
-  gInsMask = counterMask(s.insPage);
   return s;
 }
 
@@ -323,14 +393,6 @@ struct Fnv {
   }
 };
 
-template <class Res> auto hashResult(const Res &r) noexcept -> uint64_t {
-  Fnv f;
-  f.mix(r.has_value() ? 1 : 0);
-  if (!r.has_value())
-    f.mix(static_cast<uint64_t>(std::to_underlying(r.error())));
-  return f.h;
-}
-
 auto hashMatch(const stockex::book::MatchResult &m) noexcept -> uint64_t {
   Fnv f;
   f.mix(m.remaining_);
@@ -345,12 +407,29 @@ auto hashMatch(const stockex::book::MatchResult &m) noexcept -> uint64_t {
   return f.h;
 }
 
-auto clampIns(uint64_t v) noexcept -> uint32_t { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); }
+// Digest of what the book answered, computed the same way by the checked and the timed
+// pass. A few instructions per result, so the timed loop stays light.
+struct ResultDigest {
+  uint64_t h{14695981039346656037ull};
+  auto mix(uint64_t v) noexcept -> void { h = (std::rotl(h, 5) ^ v) * 0x9E3779B97F4A7C15ull; }
+  auto done(bool ok) noexcept -> void { mix(ok ? 1 : 2); }
+  auto match(const stockex::book::MatchResult &m) noexcept -> void {
+    mix(m.remaining_ + (m.overflow_ ? uint64_t{1} << 63 : 0));
+    mix(m.fills_.size());
+    for (const auto &x : m.fills_) {
+      mix(x.orderId_);
+      mix(static_cast<uint64_t>(x.price_));
+      mix((uint64_t{x.quantity_} << 32) | x.remaining_);
+    }
+  }
+};
+
+auto clamp32(uint64_t v) noexcept -> uint32_t { return static_cast<uint32_t>(std::min<uint64_t>(v, UINT32_MAX)); }
 
 // ---------------------------------------------------------------- output
 // Raw cycles, timer overhead subtracted, as little-endian uint32 (an op longer than
 // 2^32 cycles, about a second, is clamped).
-auto writeCycles(const std::string &path, const std::vector<uint64_t> &cycles, std::size_t n,
+auto writeCycles(const std::string &path, const std::vector<uint32_t> &cycles, std::size_t n,
                  uint64_t overhead) -> bool {
   std::FILE *f = std::fopen(path.c_str(), "wb");
   if (!f) {
@@ -375,7 +454,7 @@ struct Summary {
   double p50{}, p99{}, p999{}, max{}, mean{};
 };
 
-auto summarize(const std::vector<uint64_t> &cycles, std::size_t n, uint64_t overhead) -> Summary {
+auto summarize(const std::vector<uint32_t> &cycles, std::size_t n, uint64_t overhead) -> Summary {
   if (n == 0)
     return {};
   std::vector<double> v(n);
@@ -398,12 +477,12 @@ struct IpcStats {
   double insMean{}, ipc{}, insSlow{}, ipcSlow{};
 };
 
-auto ipcStats(const std::vector<uint64_t> &cycles, const std::vector<uint32_t> &ins, std::size_t n,
+auto ipcStats(const std::vector<uint32_t> &cycles, const std::vector<uint32_t> &ins, std::size_t n,
               const Overhead &ov) -> IpcStats {
   if (n == 0)
     return {};
-  auto cyc = [&](std::size_t i) { return cycles[i] > ov.cycles ? cycles[i] - ov.cycles : 0; };
-  auto ret = [&](std::size_t i) { return ins[i] > ov.instructions ? ins[i] - ov.instructions : 0; };
+  auto cyc = [&](std::size_t i) -> uint64_t { return cycles[i] > ov.cycles ? cycles[i] - ov.cycles : 0; };
+  auto ret = [&](std::size_t i) -> uint64_t { return ins[i] > ov.instructions ? ins[i] - ov.instructions : 0; };
   std::vector<uint64_t> sorted(n);
   for (std::size_t i = 0; i < n; ++i)
     sorted[i] = cyc(i);
@@ -430,6 +509,92 @@ auto writeIpcMeta(std::FILE *m, std::string_view op, const IpcStats &s) -> void 
   std::println(m, "ins_slow1.{}={:.3f}", op, s.insSlow);
   std::println(m, "ipc.{}={:.5f}", op, s.ipc);
   std::println(m, "ipc_slow1.{}={:.5f}", op, s.ipcSlow);
+}
+
+// "l3,ram" -> the events; empty when a name is unknown, repeated or there are too many.
+auto parseEvents(std::string_view list) -> std::vector<EventDef> {
+  if (list == "why")
+    list = "l3,ram,walk,brn";
+  std::vector<EventDef> out;
+  while (true) {
+    const auto comma = list.find(',');
+    const auto name = list.substr(0, comma);
+    const auto def = std::ranges::find(kEventDefs, name, &EventDef::name);
+    if (def == kEventDefs.end() || std::ranges::contains(out, name, &EventDef::name) || out.size() == kMaxEvents)
+      return {};
+    out.push_back(*def);
+    if (comma == std::string_view::npos)
+      return out;
+    list.remove_prefix(comma + 1);
+  }
+}
+
+auto isZen5() -> bool {
+  std::ifstream f("/proc/cpuinfo");
+  bool amd = false;
+  for (std::string line; std::getline(f, line) && !line.empty();) {
+    if (line.starts_with("vendor_id"))
+      amd = line.ends_with("AuthenticAMD");
+    if (line.starts_with("cpu family"))
+      return amd && line.ends_with(" 26");
+  }
+  return false;
+}
+
+// Operations of one type grouped by their own latency, and what happened inside them.
+using EventCounts = std::array<uint16_t, kMaxEvents>;
+constexpr std::array kBandFrom{0.0, 0.50, 0.90, 0.99, 0.999};
+constexpr std::array<const char *, kBandFrom.size()> kBandName{"p0-p50", "p50-p90", "p90-p99", "p99-p99.9", "p99.9+"};
+struct Band {
+  double n{}, cycles{}, ins{};               // cycles and instructions: mean per op
+  std::array<double, kMaxEvents> mean{};     // events per op
+  std::array<double, kMaxEvents> touched{};  // share of the ops with at least one
+};
+
+auto eventBands(const std::vector<uint32_t> &cycles, const std::vector<uint32_t> &ins,
+                const std::vector<EventCounts> &events, std::size_t n, const Overhead &ov)
+    -> std::array<Band, kBandFrom.size()> {
+  std::array<Band, kBandFrom.size()> out{};
+  if (n == 0)
+    return out;
+  std::vector<uint32_t> sorted(cycles.begin(), cycles.begin() + static_cast<std::ptrdiff_t>(n));
+  std::ranges::sort(sorted);
+  std::array<uint32_t, kBandFrom.size()> from{};
+  for (std::size_t b = 1; b < from.size(); ++b)
+    from[b] = sorted[std::min(n - 1, static_cast<std::size_t>(kBandFrom[b] * static_cast<double>(n)))];
+  for (std::size_t i = 0; i < n; ++i) {
+    std::size_t b = from.size() - 1;
+    while (b > 0 && cycles[i] < from[b])
+      --b;
+    Band &x = out[b];
+    ++x.n;
+    x.cycles += static_cast<double>(cycles[i] > ov.cycles ? cycles[i] - ov.cycles : 0);
+    x.ins += static_cast<double>(ins[i] > ov.instructions ? ins[i] - ov.instructions : 0);
+    for (std::size_t k = 0; k < gEventCount; ++k) {
+      x.mean[k] += events[i][k];
+      x.touched[k] += events[i][k] ? 1 : 0;
+    }
+  }
+  for (Band &x : out)
+    if (x.n > 0) {
+      x.cycles /= x.n;
+      x.ins /= x.n;
+      for (std::size_t k = 0; k < gEventCount; ++k) {
+        x.mean[k] /= x.n;
+        x.touched[k] /= x.n;
+      }
+    }
+  return out;
+}
+
+// band.<OP>.<band>=ops,cycles,instructions, then per event: mean per op, share with one
+auto writeBands(std::FILE *m, std::string_view op, const std::array<Band, kBandFrom.size()> &bands) -> void {
+  for (std::size_t b = 0; b < bands.size(); ++b) {
+    std::print(m, "band.{}.{}={:.0f},{:.3f},{:.3f}", op, kBandName[b], bands[b].n, bands[b].cycles, bands[b].ins);
+    for (std::size_t k = 0; k < gEventCount; ++k)
+      std::print(m, ",{:.5f},{:.5f}", bands[b].mean[k], bands[b].touched[k]);
+    std::println(m, "");
+  }
 }
 
 auto writeClockMeta(std::FILE *m, double before, double after, const Overhead &ov) -> void {
@@ -484,12 +649,28 @@ enum RealOp : std::size_t { kAdd, kCancel, kReduce, kExec, kMatch, kRealOps };
 constexpr std::array<const char *, kRealOps> kRealOpName{"ADD", "CANCEL", "REDUCE", "EXEC", "MATCH"};
 
 struct RealRecorder {
-  std::array<std::vector<uint64_t>, kRealOps> cycles;
+  std::array<std::vector<uint32_t>, kRealOps> cycles;
   std::array<std::vector<uint32_t>, kRealOps> ins;  // retired instructions per op
+  std::array<std::vector<EventCounts>, kRealOps> events;  // with --events
   std::array<std::size_t, kRealOps> n{};
   std::vector<uint8_t> addBucket;  // books with level stats: walk bucket of each timed ADD
   std::vector<uint8_t> addNear;    // ... and the bucket of the walk from the nearer end
 };
+
+// One call on the book, as the timed pass replays it. The checked pass writes the list,
+// with everything already decided (a venue execution is a removal or a reduction), so
+// the timed loop needs no table of its own. 24 bytes, read in order.
+enum class OpKind : uint8_t { Add, Remove, Reduce, Match };
+constexpr uint8_t kUntimed = 0xff;  // book setup: snapshot orders, clears
+struct BookOp {
+  uint64_t ref;
+  int64_t price;
+  uint32_t qty;
+  OpKind kind;
+  stockex::models::Side side;
+  uint8_t op;  // RealOp, or kUntimed
+};
+static_assert(sizeof(BookOp) == 24);
 
 // Books with level stats: ADDs grouped by how many price levels the book
 // walked to insert a new level.
@@ -509,7 +690,9 @@ constexpr std::size_t kWalkBuckets = 7;
 }
 
 struct RealStats {
-  uint64_t checksum{};
+  uint64_t checksum{};  // the feed as applied: the same for every book that follows it
+  uint64_t results{};   // digest of the book's answers: the timed pass must repeat it
+  std::size_t liveAtEnd{};
   std::array<std::size_t, kRealOps> ops{};
   std::size_t snapshotAdds{}, clears{}, auctionExecs{}, nonfifoExecs{}, matchedExecs{}, checks{}, maxLive{};
   std::array<std::size_t, kWalkBuckets> walkCount{};  // books with level stats
@@ -559,26 +742,25 @@ auto checkBook(const Book &book, const LiveOrders &live, std::size_t at) -> std:
   return {};
 }
 
-template <class Book, class Timer>
-auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *rec,
-                std::size_t checkEvery, const stockex::book::BookConfig &cfg) -> RealStats {
+// The checked pass, never timed: applies the feed to the book, keeps its own table of
+// what every live order should be, and stops at the first difference. Writes the book
+// calls it made to `ops` for the timed pass.
+template <class Book>
+auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *rec, std::size_t checkEvery,
+                 const stockex::book::BookConfig &cfg, std::vector<BookOp> &ops) -> RealStats {
   using stockex::models::Side;
   auto book = std::make_unique<Book>(cfg);
   LiveOrders live;
   live.reserve(4'000'000);
   RealStats st;
   Fnv total;
+  ResultDigest results;
+  ops.clear();
+  ops.reserve(ev.size());
   std::size_t nextCheck = checkEvery ? checkEvery : SIZE_MAX;
 
   auto fail = [&](std::size_t i, std::string msg) {
     st.error = std::format("event {} (ts {}, type {}): {}", i, ev[i].ts, std::to_underlying(ev[i].type), msg);
-  };
-  auto record = [&](RealOp op, typename Timer::Reading t0, typename Timer::Reading t1) {
-    ++st.ops[op];
-    if (rec) {
-      rec->ins[op][rec->n[op]] = clampIns(Timer::instructions(t0, t1));
-      rec->cycles[op][rec->n[op]++] = Timer::diff(t0, t1);
-    }
   };
   auto sideOf = [](uint8_t s) { return s == 1 ? Side::BUY : Side::SELL; };
   auto ended = [&](uint64_t ref) {  // an order left the book: record its lifetime in ids
@@ -591,10 +773,17 @@ auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *
     const RealEvent &e = ev[i];
     switch (e.type) {
     case RealEventType::CLEAR:
-      for (const auto &[venue, x] : live)
-        (void)book->removeOrder(venue);
+      for (const auto &[venue, x] : live) {
+        ops.push_back({venue, 0, 0, OpKind::Remove, x.side, kUntimed});
+        results.done(book->removeOrder(venue).has_value());
+      }
       live.clear();
       ++st.clears;
+      // A clear starts a new session and the venue's ids start again from zero: the
+      // lifetimes describe the last session only.
+      st.ageLog2 = {};
+      st.maxAge = st.maxRef = 0;
+      st.minRef = UINT64_MAX;
       break;
 
     case RealEventType::ADD: {
@@ -602,9 +791,10 @@ auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *
         fail(i, "add of an order id that is already live");
         return st;
       }
-      const auto t0 = Timer::start();
+      const bool snapshot = e.flags & stockex::benchmarks::REAL_FLAG_SNAPSHOT;
+      ops.push_back({e.ref, e.price, e.qty, OpKind::Add, sideOf(e.side), snapshot ? kUntimed : uint8_t{kAdd}});
       auto r = book->addOrder(e.ref, sideOf(e.side), e.price, e.qty);
-      const auto t1 = Timer::stop();
+      results.done(r.has_value());
       if (!r) {
         fail(i, std::format("addOrder failed: {} ({} live orders; a larger --config or --max-* option?)",
                             errorName(r.error()), live.size()));
@@ -613,7 +803,7 @@ auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *
       live.emplace(e.ref, ExpectedOrder{e.price, e.qty, sideOf(e.side)});
       st.maxRef = std::max(st.maxRef, e.ref);
       st.minRef = std::min(st.minRef, e.ref);
-      if (e.flags & stockex::benchmarks::REAL_FLAG_SNAPSHOT) {
+      if (snapshot) {
         ++st.snapshotAdds;
       } else {
         ++st.agedAdds;
@@ -640,11 +830,11 @@ auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *
           st.offGrid += ls.offGrid;
         }
         if (rec) {
-          rec->addBucket[rec->n[kAdd]] = bucket;
-          rec->addNear[rec->n[kAdd]] = nearBucket;
+          rec->addBucket[st.ops[kAdd]] = bucket;
+          rec->addNear[st.ops[kAdd]] = nearBucket;
         }
         }
-        record(kAdd, t0, t1);
+        ++st.ops[kAdd];
       }
       total.mix(e.ref);
       break;
@@ -664,9 +854,10 @@ auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *
         fail(i, std::format("size {} does not fit the order's remaining {}", e.qty, x.qty));
         return st;
       }
-      const auto t0 = Timer::start();
+      const RealOp op = e.type == RealEventType::CANCEL ? kCancel : e.type == RealEventType::REDUCE ? kReduce : kExec;
+      ops.push_back({e.ref, 0, e.qty, full ? OpKind::Remove : OpKind::Reduce, x.side, static_cast<uint8_t>(op)});
       auto r = full ? book->removeOrder(e.ref) : book->reduceOrder(e.ref, e.qty);
-      const auto t1 = Timer::stop();
+      results.done(r.has_value());
       if (!r) {
         fail(i, std::format("engine refused it (error {})", std::to_underlying(r.error())));
         return st;
@@ -681,8 +872,7 @@ auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *
         ++st.auctionExecs;
       if (e.flags & stockex::benchmarks::REAL_FLAG_NONFIFO)
         ++st.nonfifoExecs;
-      record(e.type == RealEventType::CANCEL ? kCancel : e.type == RealEventType::REDUCE ? kReduce : kExec,
-             t0, t1);
+      ++st.ops[op];
       total.mix(full ? 1 : 2);
       break;
     }
@@ -695,10 +885,10 @@ auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *
         fail(i, "MATCH runs past the end of the file");
         return st;
       }
-      const auto t0 = Timer::start();
+      ops.push_back({0, e.price, e.qty, OpKind::Match, sideOf(e.side), uint8_t{kMatch}});
       const auto m = book->match(sideOf(e.side), e.price, e.qty);
-      const auto t1 = Timer::stop();
-      record(kMatch, t0, t1);
+      results.match(m);
+      ++st.ops[kMatch];
       total.mix(hashMatch(m));
 
       // The engine must fill exactly the orders Nasdaq filled, in the same order.
@@ -755,7 +945,98 @@ auto replayReal(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder *
   for (const auto &[venue, x] : live)  // still live at the end: lifetime so far
     ended(venue);
   st.checksum = total.h;
+  st.results = results.h;
+  st.liveAtEnd = live.size();
   return st;
+}
+
+// The timed pass: nothing between two operations but reading the next call, writing two
+// numbers and folding the book's answer into a digest. No table, no allocation, no check.
+//
+// Disturb = true puts back what the replay did before the passes were split: a table of
+// every live order, looked up and updated around each operation (outside the timed part,
+// but in the same caches). Only to measure how much that distorted the results.
+struct PassResult {
+  uint64_t results{};
+  std::size_t liveAtEnd{};
+  int64_t ns{};  // the loop alone, without building the book
+};
+
+template <class Book, class Timer, bool Disturb>
+auto bookPass(const std::vector<BookOp> &ops, RealRecorder *rec, const stockex::book::BookConfig &cfg) -> PassResult {
+  auto book = std::make_unique<Book>(cfg);
+  ResultDigest results;
+  LiveOrders live;
+  LiveOrders::iterator it{};
+  if constexpr (Disturb)
+    live.reserve(4'000'000);
+
+  auto record = [&](uint8_t op, typename Timer::Reading t0, typename Timer::Reading t1) {
+    if (rec && op != kUntimed) {
+      const std::size_t n = rec->n[op]++;
+      rec->cycles[op][n] = clamp32(Timer::diff(t0, t1));
+      rec->ins[op][n] = clamp32(Timer::instructions(t0, t1));
+      if constexpr (std::is_same_v<Timer, PmcEventTimer>)
+        for (std::size_t k = 0; k < gEventCount; ++k)
+          rec->events[op][n][k] = static_cast<uint16_t>(std::min<uint64_t>(Timer::event(t0, t1, k), UINT16_MAX));
+    }
+  };
+
+  const int64_t begin = monoRawNs();
+  for (const BookOp &o : ops) {
+    if constexpr (Disturb)
+      if (o.kind != OpKind::Match)
+        it = live.find(o.ref);
+    switch (o.kind) {
+    case OpKind::Add: {
+      const auto t0 = Timer::start();
+      const auto r = book->addOrder(o.ref, o.side, o.price, o.qty);
+      const auto t1 = Timer::stop();
+      record(o.op, t0, t1);
+      results.done(r.has_value());
+      if constexpr (Disturb)
+        live.emplace(o.ref, ExpectedOrder{o.price, o.qty, o.side});
+      break;
+    }
+    case OpKind::Remove: {
+      const auto t0 = Timer::start();
+      const auto r = book->removeOrder(o.ref);
+      const auto t1 = Timer::stop();
+      record(o.op, t0, t1);
+      results.done(r.has_value());
+      if constexpr (Disturb)
+        live.erase(it);
+      break;
+    }
+    case OpKind::Reduce: {
+      const auto t0 = Timer::start();
+      const auto r = book->reduceOrder(o.ref, o.qty);
+      const auto t1 = Timer::stop();
+      record(o.op, t0, t1);
+      results.done(r.has_value());
+      if constexpr (Disturb)
+        it->second.qty -= o.qty;
+      break;
+    }
+    case OpKind::Match: {
+      const auto t0 = Timer::start();
+      const auto m = book->match(o.side, o.price, o.qty);
+      const auto t1 = Timer::stop();
+      record(o.op, t0, t1);
+      results.match(m);
+      if constexpr (Disturb)
+        for (const auto &f : m.fills_) {
+          it = live.find(f.orderId_);
+          if (f.remaining_ == 0)
+            live.erase(it);
+          else
+            it->second.qty = f.remaining_;
+        }
+      break;
+    }
+    }
+  }
+  return {results.h, book->liveOrders(), monoRawNs() - begin};
 }
 
 // How long orders live, counted in ids the venue issued meanwhile (every instrument
@@ -824,7 +1105,7 @@ auto printWalkReport(const RealStats &st, const RealRecorder *rec, uint64_t over
                st.maxWalk, st.maxSideLevels);
   std::println("    {:<26} {:>11} {:>7}{}", "", "adds", "share",
                rec ? "      p50      p99    p99.9     mean   share of ADD time (cycles)" : "");
-  std::array<std::vector<uint64_t>, kWalkBuckets> byBucket;
+  std::array<std::vector<uint32_t>, kWalkBuckets> byBucket;
   double totalCycles = 0;
   if (rec) {
     for (std::size_t i = 0; i < rec->n[kAdd]; ++i)
@@ -852,7 +1133,7 @@ auto printWalkReport(const RealStats &st, const RealRecorder *rec, uint64_t over
   // level list (best or worst). Latency columns are what those adds cost today.
   std::println("  ... the same adds by the walk from the NEARER end (best or worst), max {}; time = what they cost today:",
                st.maxNear);
-  std::array<std::vector<uint64_t>, kWalkBuckets> byNear;
+  std::array<std::vector<uint32_t>, kWalkBuckets> byNear;
   if (rec)
     for (std::size_t i = 0; i < rec->n[kAdd]; ++i)
       byNear[rec->addNear[i]].push_back(rec->cycles[kAdd][i]);
@@ -878,32 +1159,52 @@ auto printWalkReport(const RealStats &st, const RealRecorder *rec, uint64_t over
 
 template <class Book>
 auto runReal(const std::string &path, const std::string &impl, const std::string &prefix, int warmup,
-             const std::string &timer, bool matchMode, std::size_t checkEvery, bool locked,
-             const RunConfig &config) -> int {
+             const std::string &timer, bool matchMode, std::size_t checkEvery, bool locked, bool disturb,
+             const std::vector<EventDef> &events, const RunConfig &config) -> int {
   constexpr LevelInfo info = levelInfo<Book>();
-  const auto events = loadRealEvents(path);
+  auto feed = loadRealEvents(path);
+  const std::size_t eventCount = feed.size();
   const char *mode = matchMode ? "match" : "book";
+  const char *replay = disturb ? "disturbed" : "book only";
+
+  RealRecorder rec;
+  if (info.stats) {
+    const auto adds = static_cast<std::size_t>(
+        std::ranges::count(feed, RealEventType::ADD, &RealEvent::type));
+    rec.addBucket.assign(adds, 0);
+    rec.addNear.assign(adds, 0);
+  }
+
+  // First the checked pass: does the book follow the feed? It also lists the book calls.
+  std::vector<BookOp> ops;
+  const RealStats st = checkedPass<Book>(feed, matchMode, &rec, checkEvery, config.book, ops);
+  if (!st.error.empty()) {
+    std::println(stderr, "{} ({} mode, {}): the engine diverged from the feed\n  {}", impl, mode, config.text(), st.error);
+    return 2;
+  }
+  std::vector<RealEvent>().swap(feed);  // the timed passes read only `ops`
+
+  // Every later pass must give the same answers as the checked one.
+  auto same = [&](const PassResult &p) {
+    if (p.results == st.results && p.liveAtEnd == st.liveAtEnd)
+      return true;
+    std::println(stderr, "{} ({} mode, {}): the timed pass did not repeat the checked pass (results {:#018x}, {} live "
+                 "orders; expected {:#018x}, {})", impl, mode, config.text(), p.results, p.liveAtEnd, st.results, st.liveAtEnd);
+    return false;
+  };
 
   if (timer == "none") {
-    RealStats st;
-    int64_t ns = 0;
+    PassResult p;
     for (int w = 0; w <= warmup; ++w) {
-      const bool last = w == warmup;
-      const int64_t t0 = monoRawNs();
-      st = replayReal<Book, NullTimer>(events, matchMode, nullptr, last ? checkEvery : 0, config.book);
-      ns = monoRawNs() - t0;
-      if (!st.error.empty())
-        break;
+      p = disturb ? bookPass<Book, NullTimer, true>(ops, nullptr, config.book)
+                  : bookPass<Book, NullTimer, false>(ops, nullptr, config.book);
+      if (!same(p))
+        return 2;
     }
-    if (!st.error.empty()) {
-      std::println(stderr, "{} ({} mode, {}): the engine diverged from the feed\n  {}", impl, mode, config.text(),
-                   st.error);
-      return 2;
-    }
-    std::println("{} | {} events, {} mode | checksum {:#018x} | timer none | pass {:.1f} ms = {:.2f} ns/event "
-                 "(includes book setup) | checks OK: {} | max live {} | matched execs {} | auction execs {} | non-FIFO execs {} | {}",
-                 impl, events.size(), mode, st.checksum, static_cast<double>(ns) / 1e6,
-                 static_cast<double>(ns) / static_cast<double>(events.size()), st.checks, st.maxLive,
+    std::println("{} | {} events, {} mode | checksum {:#018x} | timer none, {} | pass {:.1f} ms = {:.2f} ns/op "
+                 "| checks OK: {} | max live {} | matched execs {} | auction execs {} | non-FIFO execs {} | {}",
+                 impl, eventCount, mode, st.checksum, replay, static_cast<double>(p.ns) / 1e6,
+                 static_cast<double>(p.ns) / static_cast<double>(std::max<std::size_t>(ops.size(), 1)), st.checks, st.maxLive,
                  st.matchedExecs, st.auctionExecs, st.nonfifoExecs, config.text());
     printAgeReport(st, nullptr, true);
     printWalkReport(st, nullptr, 0, nullptr, info);
@@ -914,55 +1215,43 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
     return 1;
   }
 
-  RealRecorder rec;
-  std::array<std::size_t, kRealOps> cap{};
-  for (const auto &e : events) {
-    switch (e.type) {
-    case RealEventType::ADD: ++cap[kAdd]; break;
-    case RealEventType::CANCEL: ++cap[kCancel]; break;
-    case RealEventType::REDUCE: ++cap[kReduce]; break;
-    case RealEventType::EXEC: ++cap[kExec]; break;
-    case RealEventType::MATCH: ++cap[kMatch]; break;
-    case RealEventType::CLEAR: break;
-    }
-  }
   for (std::size_t k = 0; k < kRealOps; ++k) {
-    rec.cycles[k].assign(cap[k], 0);  // touches every page now
-    rec.ins[k].assign(cap[k], 0);
-  }
-  if (info.stats) {
-    rec.addBucket.assign(cap[kAdd], 0);
-    rec.addNear.assign(cap[kAdd], 0);
+    rec.cycles[k].assign(st.ops[k], 0);  // touches every page now
+    rec.ins[k].assign(st.ops[k], 0);
+    if (!events.empty())
+      rec.events[k].assign(st.ops[k], EventCounts{});
   }
 
-  const PmcSetup pmc = openPmc();
+  if (!events.empty() && !isZen5()) {
+    std::println(stderr, "--events: the event codes are for Zen 5 only");
+    return 3;
+  }
+  const PmcSetup pmc = openPmc(events);
   if (!pmc.error.empty()) {
     std::println(stderr, "--timer pmc unavailable: {}", pmc.error);
     return 3;
   }
-  const Overhead ov = measureOverhead<PmcTimer>();
+  const Overhead ov = events.empty() ? measureOverhead<PmcTimer>() : measureOverhead<PmcEventTimer>();
   const uint64_t overhead = ov.cycles;
   const uint64_t resolution = measureResolution<PmcTimer>();
   const auto slotsBefore = pmc.slots();
 
-  auto pass = [&](RealRecorder *r, std::size_t every) {
-    return replayReal<Book, PmcTimer>(events, matchMode, r, every, config.book);
+  auto pass = [&](RealRecorder *r) {
+    if (!events.empty())
+      return bookPass<Book, PmcEventTimer, false>(ops, r, config.book);
+    return disturb ? bookPass<Book, PmcTimer, true>(ops, r, config.book)
+                   : bookPass<Book, PmcTimer, false>(ops, r, config.book);
   };
-  for (int w = 0; w < warmup; ++w) {
-    if (auto st = pass(nullptr, 0); !st.error.empty()) {
-      std::println(stderr, "{} ({} mode, {}): the engine diverged from the feed\n  {}", impl, mode, config.text(), st.error);
+  for (int w = 0; w < warmup; ++w)
+    if (!same(pass(nullptr)))
       return 2;
-    }
-  }
   const double ghzBefore = measureCoreGhz();
-  const RealStats st = pass(&rec, checkEvery);
+  const PassResult timed = pass(&rec);
   const double ghzAfter = measureCoreGhz();
   const double ghz = (ghzBefore + ghzAfter) / 2;
   clockWarning(ghzBefore, ghzAfter);
-  if (!st.error.empty()) {
-    std::println(stderr, "{} ({} mode, {}): the engine diverged from the feed\n  {}", impl, mode, config.text(), st.error);
+  if (!same(timed))
     return 2;
-  }
   if (pmc.slots() != slotsBefore) {
     std::println(stderr, "error: a counter was moved during the run; results discarded");
     return 4;
@@ -986,8 +1275,10 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
     std::println(m, "dataset={}", path);
     std::println(m, "input=real");
     std::println(m, "mode={}", mode);
-    std::println(m, "events={}", events.size());
+    std::println(m, "events={}", eventCount);
+    std::println(m, "replay={}", replay);
     std::println(m, "checksum={:#018x}", st.checksum);
+    std::println(m, "results={:#018x}", st.results);
     for (std::size_t k = 0; k < kRealOps; ++k)
       std::println(m, "ops_{}={}", kRealOpName[k], st.ops[k]);
     std::println(m, "snapshot_adds={}", st.snapshotAdds);
@@ -1006,6 +1297,15 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
     for (std::size_t k = 0; k < kRealOps; ++k)
       if (rec.n[k])
         writeIpcMeta(m, kRealOpName[k], ipc[k]);
+    if (!events.empty()) {
+      std::print(m, "events_counted=");
+      for (std::size_t k = 0; k < events.size(); ++k)
+        std::print(m, "{}{}", k ? "," : "", events[k].name);
+      std::println(m, "");
+      for (std::size_t k = 0; k < kRealOps; ++k)
+        if (rec.n[k])
+          writeBands(m, kRealOpName[k], eventBands(rec.cycles[k], rec.ins[k], rec.events[k], rec.n[k], ov));
+    }
     std::println(m, "warmup_passes={}", warmup);
     std::println(m, "mlock={}", locked ? 1 : 0);
     printAgeReport(st, m, false);
@@ -1014,9 +1314,9 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
     ok = false;
   }
 
-  std::println("{} | {} events, {} mode | checksum {:#018x} | timer pmc, resolution {} cycle{}{} | "
+  std::println("{} | {} events, {} mode | checksum {:#018x} | timer pmc, {}, resolution {} cycle{}{} | "
                "overhead {} cycles | core clock {:.3f} GHz | mlock {} | book checks OK: {} | {}",
-               impl, events.size(), mode, st.checksum, resolution, resolution == 1 ? "" : "s",
+               impl, eventCount, mode, st.checksum, replay, resolution, resolution == 1 ? "" : "s",
                pmc.kernel ? "" : ", user cycles only", overhead, ghz, locked ? "yes" : "NO", st.checks, config.text());
   for (std::size_t k = 0; k < kRealOps; ++k) {
     if (!rec.n[k])
@@ -1032,7 +1332,8 @@ auto usage(const char *argv0) -> int {
   std::println(stderr,
                "usage: {0} <file.events> <book> [--mode book|match] [--config small|standard|large|ipo]\n"
                "                 [--max-orders N] [--max-levels N] [--max-offgrid N] [--check-every N]\n"
-               "                 [--out PREFIX] [--warmup N] [--timer pmc|none] [--cpu N] [--no-mlock]\n"
+               "                 [--out PREFIX] [--warmup N] [--timer pmc|none] [--events LIST|why] [--disturb]\n"
+               "                 [--cpu N] [--no-mlock]\n"
                "       {0} --list          (the books)",
                argv0);
   return 1;
@@ -1060,6 +1361,8 @@ int main(int argc, char **argv) {
   int warmup = 1;
   int cpu = -1;
   bool doMlock = true;
+  bool disturb = false;
+  std::vector<EventDef> events;
   std::string timer = "pmc";
   bool matchMode = false;
   std::size_t checkEvery = 0;
@@ -1077,7 +1380,17 @@ int main(int argc, char **argv) {
       cpu = std::atoi(argv[++i]);
     else if (a == "--no-mlock")
       doMlock = false;
-    else if (a == "--timer" && i + 1 < argc) {
+    else if (a == "--disturb")
+      disturb = true;
+    else if (a == "--events" && i + 1 < argc) {
+      events = parseEvents(argv[++i]);
+      if (events.empty()) {
+        std::println(stderr, "--events wants up to {} of these, separated by commas (or `why` = l3,ram,walk,brn):", kMaxEvents);
+        for (const auto &e : kEventDefs)
+          std::println(stderr, "  {:<5} {}", e.name, e.what);
+        return 1;
+      }
+    } else if (a == "--timer" && i + 1 < argc) {
       timer = argv[++i];
       if (timer != "pmc" && timer != "none") {
         std::println(stderr, "--timer must be pmc or none (the TSC timer was removed: on Zen 5 it ticks every 10 ns)");
@@ -1122,6 +1435,11 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  if (disturb && !events.empty()) {
+    std::println(stderr, "--events and --disturb cannot be combined");
+    return 1;
+  }
+
   if (cpu >= 0) {
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -1156,7 +1474,7 @@ int main(int argc, char **argv) {
 
   int rc = 1;
   if (!withBook(impl, [&]<class Book>() {
-        rc = runReal<Book>(dataset, impl, prefix, warmup, timer, matchMode, checkEvery, locked, config);
+        rc = runReal<Book>(dataset, impl, prefix, warmup, timer, matchMode, checkEvery, locked, disturb, events, config);
       }))
     return unknownBook(impl);
   return rc;
