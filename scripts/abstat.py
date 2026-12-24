@@ -508,8 +508,9 @@ def main():
             if cfgs:
                 what.append(f"config {'/'.join(cfgs)}")
             replays = {read_meta(p + ".meta").get("replay", "with order table") for p in prefixes}
-            if replays != {"book only"}:
-                what.append(f"replay {'/'.join(sorted(replays))}")
+            if replays != {"evicted"}:
+                what.append("replay data left in the caches" if replays == {"book only"}
+                            else f"replay {'/'.join(sorted(replays))}")
             lookups = {read_meta(p + ".meta").get("lookup") for p in prefixes} - {None, "table"}
             if lookups:
                 what.append("book alone, no id lookup")

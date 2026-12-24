@@ -15,7 +15,7 @@
 //   abReplay <file.events> <book> [--mode book|match] [--config NAME] [--max-orders N]
 //            [--max-levels N] [--max-offgrid N] [--check-every N] [--out PREFIX]
 //            [--warmup N] [--timer pmc|none] [--events LIST]
-//            [--lookup table|none] [--cpu N] [--no-mlock]
+//            [--lookup table|none] [--keep-replay] [--cpu N] [--no-mlock]
 //     writes PREFIX_<OP>.u32 (uint32 core cycles per operation, little endian, timer
 //     read overhead subtracted) and PREFIX.meta (key=value): per operation type,
 //     instructions per op and IPC (all ops, and the slowest 1%), and the core clock
@@ -34,6 +34,8 @@
 //                the fast, typical and slowest operations. Read outside the timed cycles.
 //   --lookup none  time the book alone: every reference is known in advance, as if the id
 //                table cost nothing. The difference with `table` (default) is its price.
+//   --keep-replay  leave the replay's own data in the caches, where it competes with the
+//                book's (as every run did before this option existed)
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -963,6 +965,46 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
   return st;
 }
 
+// The replay's own data must not push the book's out of the caches: it is tens of bytes
+// per operation, enough to replace a 96 MB L3 every few million operations, where a
+// real engine's queues reuse the same memory. So every kEvictEvery operations, between
+// two of them, the finished part leaves the caches, and the replay waits for it.
+constexpr std::size_t kEvictEvery = 256;
+
+// Every line of [from, to), except the one `to` is in: it is still in use.
+auto evict(const void *from, const void *to) noexcept -> void {
+  constexpr std::uintptr_t line = 64;
+  const auto end = reinterpret_cast<std::uintptr_t>(to) & ~(line - 1);
+  for (auto p = reinterpret_cast<std::uintptr_t>(from) & ~(line - 1); p < end; p += line)
+    _mm_clflushopt(reinterpret_cast<void *>(p));
+}
+
+class ReplayEvictor {
+public:
+  ReplayEvictor(const std::vector<BookOp> &ops, const RealRecorder *rec) : ops_{ops}, rec_{rec} {}
+
+  auto before(std::size_t next) noexcept -> void {
+    evict(ops_.data() + doneOps_, ops_.data() + next);
+    doneOps_ = next;
+    if (rec_)
+      for (std::size_t k = 0; k < kRealOps; ++k) {
+        const std::size_t from = doneRec_[k], to = rec_->n[k];
+        evict(rec_->cycles[k].data() + from, rec_->cycles[k].data() + to);
+        evict(rec_->ins[k].data() + from, rec_->ins[k].data() + to);
+        if (!rec_->events[k].empty())
+          evict(rec_->events[k].data() + from, rec_->events[k].data() + to);
+        doneRec_[k] = to;
+      }
+    _mm_mfence();
+  }
+
+private:
+  const std::vector<BookOp> &ops_;
+  const RealRecorder *rec_;
+  std::size_t doneOps_{};
+  std::array<std::size_t, kRealOps> doneRec_{};
+};
+
 // The timed pass: nothing between two operations but reading the next call, writing two
 // numbers and folding the book's answer into a digest. No allocation, no check.
 //
@@ -975,7 +1017,7 @@ struct PassResult {
 };
 
 template <class Book, class Timer, bool Table>
-auto bookPass(const std::vector<BookOp> &ops, std::size_t ids, RealRecorder *rec,
+auto bookPass(const std::vector<BookOp> &ops, std::size_t ids, bool evictReplay, RealRecorder *rec,
               const stockex::book::BookConfig &cfg) -> PassResult {
   auto book = std::make_unique<Book>(cfg);
   stockex::engine::RefTable table{Table ? ids : 0};
@@ -999,7 +1041,11 @@ auto bookPass(const std::vector<BookOp> &ops, std::size_t ids, RealRecorder *rec
   };
 
   const int64_t begin = monoRawNs();
-  for (const BookOp &o : ops) {
+  ReplayEvictor evictor{ops, rec};
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    if (evictReplay && i % kEvictEvery == 0)
+      evictor.before(i);
+    const BookOp &o = ops[i];
     switch (o.kind) {
     case OpKind::Add: {
       const auto t0 = Timer::start();
@@ -1160,7 +1206,7 @@ auto printWalkReport(const RealStats &st, const RealRecorder *rec, uint64_t over
 
 template <class Book>
 auto runReal(const std::string &path, const std::string &impl, const std::string &prefix, int warmup,
-             const std::string &timer, bool matchMode, std::size_t checkEvery, bool locked, bool table,
+             const std::string &timer, bool matchMode, std::size_t checkEvery, bool locked, bool table, bool evictReplay,
              const std::vector<EventDef> &events, const RunConfig &config) -> int {
   constexpr LevelInfo info = levelInfo<Book>();
   auto feed = loadRealEvents(path);
@@ -1197,8 +1243,8 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
   if (timer == "none") {
     PassResult p;
     for (int w = 0; w <= warmup; ++w) {
-      p = table ? bookPass<Book, NullTimer, true>(ops, st.ids, nullptr, config.book)
-                : bookPass<Book, NullTimer, false>(ops, st.ids, nullptr, config.book);
+      p = table ? bookPass<Book, NullTimer, true>(ops, st.ids, evictReplay, nullptr, config.book)
+                : bookPass<Book, NullTimer, false>(ops, st.ids, evictReplay, nullptr, config.book);
       if (!same(p))
         return 2;
     }
@@ -1239,8 +1285,8 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
 
   auto pass = [&](RealRecorder *r) {
     auto run = [&]<class Timer>() {
-      return table ? bookPass<Book, Timer, true>(ops, st.ids, r, config.book)
-                   : bookPass<Book, Timer, false>(ops, st.ids, r, config.book);
+      return table ? bookPass<Book, Timer, true>(ops, st.ids, evictReplay, r, config.book)
+                   : bookPass<Book, Timer, false>(ops, st.ids, evictReplay, r, config.book);
     };
     return events.empty() ? run.template operator()<PmcTimer>() : run.template operator()<PmcEventTimer>();
   };
@@ -1278,7 +1324,7 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
     std::println(m, "input=real");
     std::println(m, "mode={}", mode);
     std::println(m, "events={}", eventCount);
-    std::println(m, "replay=book only");
+    std::println(m, "replay={}", evictReplay ? "evicted" : "book only");
     std::println(m, "lookup={}", lookup);
     std::println(m, "order_ids={}", st.ids - 1);
     std::println(m, "checksum={:#018x}", st.checksum);
@@ -1337,7 +1383,7 @@ auto usage(const char *argv0) -> int {
                "usage: {0} <file.events> <book> [--mode book|match] [--config small|standard|large|ipo]\n"
                "                 [--max-orders N] [--max-levels N] [--max-offgrid N] [--check-every N]\n"
                "                 [--out PREFIX] [--warmup N] [--timer pmc|none] [--events LIST|why]\n"
-               "                 [--lookup table|none] [--cpu N] [--no-mlock]\n"
+               "                 [--lookup table|none] [--keep-replay] [--cpu N] [--no-mlock]\n"
                "       {0} --list          (the books)",
                argv0);
   return 1;
@@ -1366,6 +1412,7 @@ int main(int argc, char **argv) {
   int cpu = -1;
   bool doMlock = true;
   bool table = true;
+  bool evictReplay = true;
   std::vector<EventDef> events;
   std::string timer = "pmc";
   bool matchMode = false;
@@ -1384,6 +1431,8 @@ int main(int argc, char **argv) {
       cpu = std::atoi(argv[++i]);
     else if (a == "--no-mlock")
       doMlock = false;
+    else if (a == "--keep-replay")
+      evictReplay = false;
     else if (a == "--lookup" && i + 1 < argc) {
       const std::string_view l = argv[++i];
       if (l != "table" && l != "none")
@@ -1477,7 +1526,7 @@ int main(int argc, char **argv) {
 
   int rc = 1;
   if (!withBook(impl, [&]<class Book>() {
-        rc = runReal<Book>(dataset, impl, prefix, warmup, timer, matchMode, checkEvery, locked, table, events, config);
+        rc = runReal<Book>(dataset, impl, prefix, warmup, timer, matchMode, checkEvery, locked, table, evictReplay, events, config);
       }))
     return unknownBook(impl);
   return rc;
