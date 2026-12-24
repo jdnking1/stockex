@@ -26,10 +26,13 @@ Method
   * The two variants are shown by name: from variants.csv written by ab_orderbook.sh
     (its -L option, else the book or build names), or --labels for older results.
 
---plot saves two pictures per dataset in the results directory; --show also opens them:
+--matches adds MATCH latency by the number of orders filled and of levels touched.
+
+--plot saves up to three pictures per dataset in the results directory; --show also opens them:
   <dataset>.png               latency by percentile, run-to-run spread of p99, B vs A with 95% CIs
   <dataset>-distribution.png  how many ops took how long, all runs together: the body on a
                               linear scale, and the whole range on a log scale
+  <dataset>-matches.png       MATCH latency by orders filled and levels touched
 
 Needs numpy (and matplotlib for --plot); uses scipy for the exact Mann-Whitney test when available.
 """
@@ -412,6 +415,227 @@ def plot_distribution(ds, names, hists, path, unit, ghz):
         plt.close(fig)
 
 
+# ---------------------------------------------------------------- matches by size
+
+FEW, FEW_P99 = 100, 1000  # matches a group needs for its median / its p99 to mean much
+
+
+def size_groups(sizes):
+    """1, 2, 3-4, 5-8, 9-16, ... up to the largest: [(label, first, last)]."""
+    out, lo, hi = [], 1, 1
+    while lo <= sizes.max():
+        out.append((str(lo) if lo == hi else f"{lo}-{hi}", lo, hi))
+        lo, hi = hi + 1, hi * 2
+    return out
+
+
+def load_matches(prefixes, unit):
+    """Latency (runs x matches), orders and levels of every match, extras by name (runs x matches)."""
+    def col(p, name):
+        f = f"{p}_MATCH_{name}.u32"
+        return np.fromfile(f, dtype="<u4").astype(np.float64) if os.path.exists(f) else None
+    lat, extras, orders, levels = [], defaultdict(list), None, None
+    for p in prefixes:
+        o, l = col(p, "fills"), col(p, "levels")
+        if unit != "cycles" or o is None or l is None or not sample_file(p, "MATCH"):
+            return None
+        if orders is not None and not (np.array_equal(o, orders) and np.array_equal(l, levels)):
+            return None
+        orders, levels = o, l
+        lat.append(load_samples(p, "MATCH").astype(np.float64))
+        for e in ["ins"] + [e for e in read_meta(p + ".meta").get("events_counted", "").split(",") if e]:
+            extras[e].append(col(p, e))
+    if orders is None or any(x.size != orders.size for x in lat) or not (orders > 0).any():
+        return None
+    keep = orders > 0
+    return {"lat": np.array(lat)[:, keep], "orders": orders[keep], "levels": levels[keep],
+            "extras": {e: np.array(v)[:, keep] for e, v in extras.items()
+                       if len(v) == len(lat) and all(x is not None for x in v)}}
+
+
+def over_runs(rows, f):
+    """Median over runs of a statistic of one group's matches."""
+    return float(np.median([f(r) for r in rows]))
+
+
+def pct(q):
+    return lambda r: np.percentile(r, q, method="higher")
+
+
+def fit_match_cost(m):
+    """cycles = first + per_order (orders - 1) + per_level (levels - 1), least relative error, median over runs."""
+    pairs, cell = np.unique(np.stack([m["orders"], m["levels"]]), axis=1, return_inverse=True)
+    cell = cell.ravel()
+    n = np.bincount(cell)
+    x = np.stack([np.ones(n.size), pairs[0] - 1, pairs[1] - 1], axis=1)
+    used = [0] + [k for k in (1, 2) if np.ptp(x[:, k]) > 0]
+    fits = []
+    for run in m["lat"]:
+        mean = np.bincount(cell, run) / n
+        pred = np.maximum(mean, 1)
+        for _ in range(20):
+            w = np.sqrt(n) / pred
+            c, *_ = np.linalg.lstsq(x[:, used] * w[:, None], mean * w, rcond=None)
+            pred = np.maximum(x[:, used] @ c, 1)
+        full = np.zeros(3)
+        full[used] = c
+        fits.append(full)
+    return np.median(fits, axis=0)
+
+
+def print_matches(ma, mb, names):
+    W = max(9, *(len(n) for n in names.values()))
+    total = {v: over_runs(m["lat"], np.sum) for v, m in (("A", ma), ("B", mb))}
+    for by, title in (("orders", "orders filled"), ("levels", "levels touched")):
+        print(f"\n   by {title}: cycles per match (A = {names['A']}, B = {names['B']})")
+        print(f"     {by:>10} {'matches':>9} {'time A':>7} | {'p50 A':>8} {'p50 B':>8} {'change':>8} |"
+              f" {'p99 A':>8} {'p99 B':>8} {'change':>8} | {'per order A':>11} {'B':>7}")
+        for label, lo, hi in size_groups(ma[by]):
+            g = (ma[by] >= lo) & (ma[by] <= hi)
+            n = int(g.sum())
+            if not n:
+                continue
+            la, lb = ma["lat"][:, g], mb["lat"][:, g]
+            a, b = over_runs(la, np.median), over_runs(lb, np.median)
+            cells = f"{fmt_cycles(a):>8} {fmt_cycles(b):>8} {(b / a - 1) * 100:+7.1f}% |"
+            if n >= FEW_P99:
+                a, b = over_runs(la, pct(99)), over_runs(lb, pct(99))
+                cells += f" {fmt_cycles(a):>8} {fmt_cycles(b):>8} {(b / a - 1) * 100:+7.1f}% |"
+            else:
+                cells += f" {'-':>8} {'-':>8} {'-':>8} |"
+            filled = ma["orders"][g].sum()
+            cells += f" {over_runs(la, np.sum) / filled:11.1f} {over_runs(lb, np.sum) / filled:7.1f}"
+            few = "  few matches" if n < FEW else ""
+            print(f"     {label:>10} {n:9,} {over_runs(la, np.sum) / total['A'] * 100:6.1f}% | {cells}{few}")
+
+    print("\n   cost of a match, fitted over all of them:")
+    for v, m in (("A", ma), ("B", mb)):
+        c = fit_match_cost(m)
+        worst = 0.0
+        for _, lo, hi in size_groups(m["orders"]):
+            g = (m["orders"] >= lo) & (m["orders"] <= hi)
+            if g.sum() >= FEW:
+                real = over_runs(m["lat"][:, g], np.mean)
+                fit = np.mean(c[0] + c[1] * (m["orders"][g] - 1) + c[2] * (m["levels"][g] - 1))
+                worst = max(worst, abs(fit / real - 1))
+        print(f"     {names[v]:<{W}}  {c[0]:.0f} cycles for one order, {c[1]:+.1f} per extra order, "
+              f"{c[2]:+.1f} per extra level  (off by up to {worst * 100:.0f}% on a group's mean)")
+
+    for v, m in (("A", ma), ("B", mb)):
+        extras = m["extras"]
+        if len(extras) < 2:
+            continue
+        print(f"\n   inside {names[v]}: per match, by orders filled")
+        print(f"     {'orders':>10} {'cycles':>9} {'ins':>8}"
+              + "".join(f" {EVENT_TITLE.get(e, e):>12}" for e in extras if e != "ins"))
+        for label, lo, hi in size_groups(m["orders"]):
+            g = (m["orders"] >= lo) & (m["orders"] <= hi)
+            if g.any():
+                print(f"     {label:>10} {fmt_cycles(over_runs(m['lat'][:, g], np.mean)):>9}"
+                      f" {over_runs(extras['ins'][:, g], np.mean):8,.0f}"
+                      + "".join(f" {over_runs(x[:, g], np.mean):12.2f}" for e, x in extras.items() if e != "ins"))
+
+
+def plot_matches(ds, names, ma, mb, path, ghz):
+    import matplotlib
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap, LogNorm, TwoSlopeNorm
+
+    plt.rcParams.update({"font.size": 9, "axes.edgecolor": INK2, "axes.labelcolor": INK,
+                         "xtick.color": INK2, "ytick.color": INK2, "axes.titlecolor": INK,
+                         "axes.spines.top": False, "axes.spines.right": False})
+    fig = plt.figure(figsize=(16, 9.6))
+    grid = fig.add_gridspec(2, 6, height_ratios=[1.1, 1])
+    data = {"A": ma, "B": mb}
+    groups = {by: [g for g in size_groups(ma[by]) if ((ma[by] >= g[1]) & (ma[by] <= g[2])).any()]
+              for by in ("orders", "levels")}
+
+    first = None
+    for i, (by, title) in enumerate((("orders", "orders filled"), ("levels", "price levels touched"))):
+        ax = fig.add_subplot(grid[0, 3 * i:3 * i + 3], sharey=first)
+        first = first or ax
+        masks = [(ma[by] >= lo) & (ma[by] <= hi) for _, lo, hi in groups[by]]
+        n = np.array([g.sum() for g in masks])
+        x = np.arange(len(masks))
+        for v in ("A", "B"):
+            lat = data[v]["lat"]
+            p10, p50, p90, p99 = (np.array([over_runs(lat[:, g], pct(q)) for g in masks]) for q in (10, 50, 90, 99))
+            ax.fill_between(x, np.where(n >= FEW, p10, np.nan), np.where(n >= FEW, p90, np.nan),
+                            color=COLOR[v], alpha=0.13, linewidth=0)
+            ax.plot(x, p50, color=COLOR[v], linewidth=2, label=names[v])
+            ax.plot(x, np.where(n >= FEW_P99, p99, np.nan), color=COLOR[v], linewidth=1.3, linestyle=(0, (4, 3)),
+                    marker="_", markersize=9, markeredgewidth=1.8)
+            for few in (False, True):
+                k = (n < FEW) == few
+                ax.scatter(x[k], p50[k], s=40, zorder=3, linewidth=1.8, edgecolor=COLOR[v],
+                           color="white" if few else COLOR[v])
+        ax.set_yscale("log")
+        ax.set_xticks(x, [f"{label}\n{c:,}" for (label, _, _), c in zip(groups[by], n)])
+        ax.set_xlabel(f"{title}   (below: number of matches)")
+        ax.grid(True, axis="y", color=GRID, linewidth=0.8)
+        ax.set_axisbelow(True)
+        ax.set_title(f"MATCH latency by {title}", loc="left")
+        if i == 0:
+            ax.set_ylabel("latency (cycles, log)")
+            ax.plot([], [], color=INK2, linewidth=1.3, linestyle=(0, (4, 3)), marker="_", markersize=9,
+                    markeredgewidth=1.8, label=f"p99 ({FEW_P99:,}+ matches)")
+            ax.fill_between([], [], [], color=INK2, alpha=0.2, linewidth=0, label="p10 to p90")
+            ax.scatter([], [], s=40, color="white", edgecolor=INK2, linewidth=1.8, label=f"fewer than {FEW} matches")
+            ax.legend(frameon=False, loc="upper left")
+        elif ghz:
+            sec = ax.secondary_yaxis("right", functions=(lambda c: c / ghz, lambda t: t * ghz))
+            sec.set_ylabel("~ns", color=INK2)
+
+    rows, cols = groups["levels"], groups["orders"]
+    med = {v: np.full((len(rows), len(cols)), np.nan) for v in data}
+    count = np.zeros((len(rows), len(cols)), dtype=int)
+    for r, (_, l0, l1) in enumerate(rows):
+        for c, (_, o0, o1) in enumerate(cols):
+            g = (ma["levels"] >= l0) & (ma["levels"] <= l1) & (ma["orders"] >= o0) & (ma["orders"] <= o1)
+            count[r, c] = g.sum()
+            if count[r, c]:
+                for v in data:
+                    med[v][r, c] = over_runs(data[v]["lat"][:, g], np.median)
+    lo, hi = np.nanmin([med["A"], med["B"]]), np.nanmax([med["A"], med["B"]])
+    blues = LinearSegmentedColormap.from_list("cost", ["#eaf2fc", "#86b6ef", "#257de0", "#0d366b"])
+    versus = LinearSegmentedColormap.from_list("versus", [COLOR["B"], "#f0efec", COLOR["A"]])
+    change = (med["B"] / med["A"] - 1) * 100
+    span = max(5.0, float(np.nanmax(np.abs(change))))
+    panels = ((med["A"], blues, LogNorm(lo, max(hi, lo + 1)), f"{names['A']}: median cycles"),
+              (med["B"], blues, LogNorm(lo, max(hi, lo + 1)), f"{names['B']}: median cycles"),
+              (change, versus, TwoSlopeNorm(0, -span, span),
+               f"{names['B']} vs {names['A']}\nblue: {names['A']} faster, orange: {names['B']} faster"))
+    for i, (z, cmap, norm, title) in enumerate(panels):
+        ax = fig.add_subplot(grid[1, 2 * i:2 * i + 2])
+        ax.pcolormesh(np.arange(len(cols) + 1), np.arange(len(rows) + 1), z, cmap=cmap, norm=norm,
+                      edgecolor="white", linewidth=1.5)
+        for r in range(len(rows)):
+            for c in range(len(cols)):
+                if count[r, c]:
+                    red, green, blue, _ = cmap(norm(z[r, c]))
+                    dark = 0.299 * red + 0.587 * green + 0.114 * blue < 0.55
+                    text = f"{z[r, c]:+.0f}%" if i == 2 else f"{z[r, c]:,.0f}"
+                    ax.text(c + 0.5, r + 0.5, text + ("*" if count[r, c] < FEW else ""), ha="center", va="center",
+                            fontsize=6.5 if len(cols) > 9 else 7.5, color="white" if dark else INK)
+        ax.set_xticks(np.arange(len(cols)) + 0.5, [g[0] for g in cols], rotation=45 if len(cols) > 7 else 0)
+        ax.set_yticks(np.arange(len(rows)) + 0.5, [g[0] for g in rows])
+        ax.tick_params(length=0)
+        for s in ax.spines.values():
+            s.set_visible(False)
+        ax.set_xlabel("orders filled")
+        ax.set_title(title, loc="left", fontsize=9)
+        if i == 0:
+            ax.set_ylabel("price levels touched")
+    fig.suptitle(f"{ds}   what the size of a match costs   (* = fewer than {FEW} matches)",
+                 x=0.01, ha="left", fontsize=11, color=INK)
+    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.savefig(path, dpi=130, facecolor="white")
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        plt.close(fig)
+
+
 def fmt_cycles(x):
     return f"{x:,.0f}" if x >= 1000 else f"{x:.1f}"
 
@@ -444,9 +668,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("results")
     ap.add_argument("--csv", help="also write the comparison table to this CSV file")
+    ap.add_argument("--matches", action="store_true", help="also print MATCH latency by orders filled and levels touched")
     ap.add_argument("--pooled", action="store_true", help="also print pooled percentiles of all samples")
     ap.add_argument("--boot", type=int, default=10000, help="bootstrap resamples (default 10000)")
-    ap.add_argument("--plot", action="store_true", help="save two PNGs per dataset in the results directory")
+    ap.add_argument("--plot", action="store_true", help="save the pictures in the results directory")
     ap.add_argument("--show", action="store_true", help="also open the plots in a window (implies --plot)")
     ap.add_argument("--labels", help="names for variants A and B, e.g. walk,index (overrides variants.csv)")
     args = ap.parse_args()
@@ -572,6 +797,7 @@ def main():
 
         plot_data = {}
         hists = {}
+        matches = None
         for op in OPS:
             if not all(sample_file(p, op) for p in pa + pb):
                 continue
@@ -613,6 +839,14 @@ def main():
                     compare(op, kind, name, None, a, b, n_run)
             print_bands(op, pa, na)
             print_bands(op, pb, nb)
+            if op == "MATCH" and (args.matches or args.plot):
+                ma, mb = load_matches(pa, unit), load_matches(pb, unit)
+                if ma and mb and np.array_equal(ma["orders"], mb["orders"]) and np.array_equal(ma["levels"], mb["levels"]):
+                    matches = (ma, mb)
+                    if args.matches:
+                        print_matches(ma, mb, names)
+                elif args.matches:
+                    print("   no match sizes: recorded by an older abReplay, or the books made different matches")
 
             if args.plot:
                 plot_data[op] = {"curves": curves, "per": per,
@@ -633,7 +867,11 @@ def main():
             plot_dataset(ds, names, plot_data, len(pa), len(pb), png, unit, ghz)
             dist = os.path.join(args.results, f"{ds}-distribution.png")
             plot_distribution(ds, names, {op: h for op, h in hists.items() if len(h) == 2}, dist, unit, ghz)
-            print(f"\nplots written to {png}\n             and {dist}")
+            pictures = [png, dist]
+            if matches:
+                pictures.append(os.path.join(args.results, f"{ds}-matches.png"))
+                plot_matches(ds, names, *matches, pictures[-1], ghz)
+            print("\nplots written to " + "\n                 ".join(pictures))
 
     print("\nnoise = run-to-run median absolute deviation. A difference smaller than the noise,"
           "\nor than what an A/A run reports, is not a real effect."

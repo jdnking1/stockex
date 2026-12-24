@@ -34,6 +34,8 @@
 #   -e LIST      also count cache misses, page walks and mispredicted branches in every
 #                operation (Zen 5): up to 4 of l2,l3,ram,walk,brn, or `why` = l3,ram,walk,brn.
 #                The report then shows them for the fast, typical and slowest operations.
+#   -M           also print MATCH latency by orders filled and levels touched (always
+#                recorded and plotted; later: scripts/abstat.py DIR --matches)
 #   -E ARGS      extra abReplay arguments for variant B only, e.g. -E "--lookup none" with
 #                the same book twice: what looking orders up by id costs
 #   -L A,B       names for the two variants in every report, e.g. -L "chunk 128,chunk 64".
@@ -51,14 +53,14 @@ A=list-ladder B=chunk128-ladder REAL="" CONFIG=standard MODE=match ROUNDS=20 CPU
 OUT="results/ab-$(date +%Y%m%d-%H%M%S)" BUILD=build BUILD_A="" BUILD_B=""
 ISO="1-7,17-23"
 
-usage() { sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
-LABELS="" EXTRA_B="" EVENTS=""
-while getopts a:b:r:C:m:n:c:w:p:l:o:B:X:Y:e:E:L:h opt; do
+usage() { sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+LABELS="" EXTRA_B="" EVENTS="" REPORT=()
+while getopts a:b:r:C:m:n:c:w:p:l:o:B:X:Y:e:ME:L:h opt; do
   case $opt in
     a) A=$OPTARG ;; b) B=$OPTARG ;; r) REAL=$OPTARG ;; C) CONFIG=$OPTARG ;; m) MODE=$OPTARG ;; n) ROUNDS=$OPTARG ;;
     c) CPU_=$OPTARG ;; w) WARMUP=$OPTARG ;; p) PAUSE=$OPTARG ;; l) LAUNCH=$OPTARG ;;
     o) OUT=$OPTARG ;; B) BUILD=$OPTARG ;; X) BUILD_A=$OPTARG ;; Y) BUILD_B=$OPTARG ;;
-    e) EVENTS=$OPTARG ;; E) EXTRA_B=$OPTARG ;; L) LABELS=$OPTARG ;; *) usage ;;
+    e) EVENTS=$OPTARG ;; M) REPORT=(--matches) ;; E) EXTRA_B=$OPTARG ;; L) LABELS=$OPTARG ;; *) usage ;;
   esac
 done
 [[ $LAUNCH == bench || $LAUNCH == plain ]] || usage
@@ -196,7 +198,7 @@ echo "done: $OUT"
 STAT="$(dirname "$(realpath "$0")")/abstat.py"
 if command -v python3 >/dev/null && [[ -f $STAT ]]; then
   PLOT=(); python3 -c 'import matplotlib' 2>/dev/null && PLOT=(--plot)
-  python3 "$STAT" "$OUT" "${PLOT[@]}" | tee "$OUT/report.txt"
+  python3 "$STAT" "$OUT" "${PLOT[@]}" "${REPORT[@]}" | tee "$OUT/report.txt"
 else
   echo "next: python3 scripts/abstat.py $OUT"
 fi

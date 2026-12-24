@@ -662,6 +662,8 @@ struct RealRecorder {
   std::array<std::size_t, kRealOps> n{};
   std::vector<uint8_t> addBucket;  // books with level stats: walk bucket of each timed ADD
   std::vector<uint8_t> addNear;    // ... and the bucket of the walk from the nearer end
+  std::vector<uint32_t> matchFills;   // orders each MATCH filled (counted by the checked pass)
+  std::vector<uint32_t> matchLevels;  // price levels it took them from
 };
 
 // One call on the book, as the timed pass replays it. The checked pass writes the list,
@@ -904,6 +906,13 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
       results.match(m);
       ++st.ops[kMatch];
       total.mix(hashMatch(m, venueOf));
+      if (rec) {
+        uint32_t levels = 0;
+        for (std::size_t k = 0; k < m.fills_.size(); ++k)
+          levels += k == 0 || m.fills_[k].price_ != m.fills_[k - 1].price_;
+        rec->matchFills.push_back(static_cast<uint32_t>(m.fills_.size()));
+        rec->matchLevels.push_back(levels);
+      }
 
       // The engine must fill exactly the orders Nasdaq filled, in the same order.
       bool same = m.fills_.size() == n && m.remaining_ == 0;
@@ -1313,6 +1322,17 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
   for (std::size_t k = 0; k < kRealOps; ++k)
     if (rec.n[k])
       ok &= writeCycles(prefix + "_" + kRealOpName[k] + ".u32", rec.cycles[k], rec.n[k], overhead);
+  if (rec.n[kMatch]) {  // one entry per MATCH, in the order of its latencies
+    ok &= writeCycles(prefix + "_MATCH_fills.u32", rec.matchFills, rec.matchFills.size(), 0);
+    ok &= writeCycles(prefix + "_MATCH_levels.u32", rec.matchLevels, rec.matchLevels.size(), 0);
+    ok &= writeCycles(prefix + "_MATCH_ins.u32", rec.ins[kMatch], rec.n[kMatch], ov.instructions);
+    for (std::size_t e = 0; e < events.size(); ++e) {
+      std::vector<uint32_t> count(rec.n[kMatch]);
+      for (std::size_t i = 0; i < count.size(); ++i)
+        count[i] = rec.events[kMatch][i][e];
+      ok &= writeCycles(std::format("{}_MATCH_{}.u32", prefix, events[e].name), count, count.size(), 0);
+    }
+  }
   if (std::FILE *m = std::fopen((prefix + ".meta").c_str(), "w")) {
     std::println(m, "impl={}", impl);
     std::println(m, "book={}", stockex::book::catalog::describe<Book>());
