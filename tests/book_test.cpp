@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include "book/catalog.hpp"
+#include "book_by_id.hpp"
 
 namespace stockex::book {
 namespace {
@@ -23,7 +24,7 @@ constexpr Price usd(double dollars) { return static_cast<Price>(dollars * 1e9 + 
 
 template <class T> struct ToTypes;
 template <class... E> struct ToTypes<std::tuple<E...>> {
-  using type = ::testing::Types<typename E::type...>;
+  using type = ::testing::Types<ById<typename E::type>...>;
 };
 using AllBooks = ToTypes<catalog::Books>::type;
 
@@ -390,6 +391,44 @@ TYPED_TEST(BookTest, OffGridCapacity) {
   } else {
     EXPECT_TRUE(third.has_value()) << "only ladder books limit off-grid levels";
   }
+}
+
+// ---------------------------------------------------------------- references
+
+// Whatever reference comes in, the book only acts on the live order with that id.
+TYPED_TEST(BookTest, WrongReferencesAreRefused) {
+  using Book = TypeParam;
+  auto &book = static_cast<typename Book::Base &>(*this->book_);
+  const auto zero = book.addOrder(0, BUY, 100, 10);
+  const auto one = book.addOrder(1, BUY, 100, 20);
+  const auto other = book.addOrder(2, SELL, 200, 30);
+  ASSERT_TRUE(zero && one && other);
+  ASSERT_NE(*zero, *one);
+  auto refused = [&](OrderRef ref, OrderId id) {
+    const auto a = book.removeOrder(ref, id);
+    const auto b = book.reduceOrder(ref, id, 1);
+    EXPECT_FALSE(a.has_value() || b.has_value() || book.lookupOrder(ref, id)) << ref << " with id " << id;
+    if (!a) {
+      EXPECT_EQ(a.error(), BookError::UnknownOrderId);
+    }
+  };
+  refused(*zero, 1);
+  refused(*one, 2);
+  refused(*other, 0);
+  refused(kNoRef, 0);
+  std::mt19937_64 rng(6);
+  for (int i = 0; i < 2'000; ++i) {
+    const auto far = static_cast<OrderRef>(rng());
+    const auto near = static_cast<OrderRef>(rng() % 1'000);  // slots never used
+    for (OrderId id : {OrderId{0}, OrderId{1}, kNoOrder})
+      for (OrderRef ref : {far, near})
+        if (ref != *zero && ref != *one && ref != *other)
+          refused(ref, id);
+  }
+  EXPECT_EQ(book.lookupOrder(*zero, 0)->qty_, 10u);
+  EXPECT_EQ(book.lookupOrder(*one, 1)->qty_, 20u);
+  EXPECT_EQ(book.lookupOrder(*other, 2)->qty_, 30u);
+  EXPECT_EQ(book.liveOrders(), 3u);
 }
 
 // ---------------------------------------------------------------- reduce

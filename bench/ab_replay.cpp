@@ -4,8 +4,9 @@
 // catalog (src/book/catalog.hpp) in two separate steps: a checked pass, never timed,
 // compares the book with the feed after every event; then timed passes make the same
 // calls on a new book with nothing else in the loop, and must get the same answers.
-// Order ids are the venue's order references (an exchange-wide sequence, so
-// each book sees a sparse subset). Pinning is left to the launcher (bench /
+// The book's orders are renumbered 1, 2, 3... as they arrive, as an engine with one id
+// counter per instrument would, and a table of their references (engine/ref_table.hpp)
+// is looked up inside the timed operations. Pinning is left to the launcher (bench /
 // ab_orderbook.sh) unless --cpu is given.
 //
 //   abReplay --list
@@ -13,8 +14,8 @@
 //
 //   abReplay <file.events> <book> [--mode book|match] [--config NAME] [--max-orders N]
 //            [--max-levels N] [--max-offgrid N] [--check-every N] [--out PREFIX]
-//            [--warmup N] [--timer pmc|none] [--events LIST] [--disturb]
-//            [--cpu N] [--no-mlock]
+//            [--warmup N] [--timer pmc|none] [--events LIST]
+//            [--lookup table|none] [--cpu N] [--no-mlock]
 //     writes PREFIX_<OP>.u32 (uint32 core cycles per operation, little endian, timer
 //     read overhead subtracted) and PREFIX.meta (key=value): per operation type,
 //     instructions per op and IPC (all ops, and the slowest 1%), and the core clock
@@ -31,9 +32,8 @@
 //   --events L   also count cache, TLB and branch events in every operation (Zen 5 only), up
 //                to 4 of l2,l3,ram,walk,brn (or `why` = l3,ram,walk,brn), and report them for
 //                the fast, typical and slowest operations. Read outside the timed cycles.
-//   --disturb    during the timed pass, also keep a table of every live order, as this
-//                tool did before the checks had their own pass: shows how much that
-//                extra cache use changed the results.
+//   --lookup none  time the book alone: every reference is known in advance, as if the id
+//                table cost nothing. The difference with `table` (default) is its price.
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -46,6 +46,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <expected>
 #include <format>
 #include <fstream>
 #include <immintrin.h>
@@ -67,6 +68,7 @@
 
 #include "book/catalog.hpp"
 #include "book/config.hpp"
+#include "engine/ref_table.hpp"
 #include "real_event.hpp"
 
 
@@ -393,13 +395,13 @@ struct Fnv {
   }
 };
 
-auto hashMatch(const stockex::book::MatchResult &m) noexcept -> uint64_t {
+auto hashMatch(const stockex::book::MatchResult &m, const std::vector<uint64_t> &venueOf) noexcept -> uint64_t {
   Fnv f;
   f.mix(m.remaining_);
   f.mix(m.overflow_ ? 1 : 0);
   f.mix(m.fills_.size());
   for (const auto &x : m.fills_) {
-    f.mix(x.orderId_);
+    f.mix(venueOf[x.orderId_]);
     f.mix(static_cast<uint64_t>(x.price_));
     f.mix(x.quantity_);
     f.mix(x.remaining_);
@@ -413,6 +415,9 @@ struct ResultDigest {
   uint64_t h{14695981039346656037ull};
   auto mix(uint64_t v) noexcept -> void { h = (std::rotl(h, 5) ^ v) * 0x9E3779B97F4A7C15ull; }
   auto done(bool ok) noexcept -> void { mix(ok ? 1 : 2); }
+  auto add(const std::expected<stockex::book::OrderRef, stockex::book::BookError> &r) noexcept -> void {
+    mix(r ? *r : ~uint64_t{0});
+  }
   auto match(const stockex::book::MatchResult &m) noexcept -> void {
     mix(m.remaining_ + (m.overflow_ ? uint64_t{1} << 63 : 0));
     mix(m.fills_.size());
@@ -659,11 +664,12 @@ struct RealRecorder {
 
 // One call on the book, as the timed pass replays it. The checked pass writes the list,
 // with everything already decided (a venue execution is a removal or a reduction), so
-// the timed loop needs no table of its own. 24 bytes, read in order.
+// the timed loop needs nothing else. 24 bytes, read in order.
 enum class OpKind : uint8_t { Add, Remove, Reduce, Match };
 constexpr uint8_t kUntimed = 0xff;  // book setup: snapshot orders, clears
 struct BookOp {
-  uint64_t ref;
+  uint32_t id;
+  stockex::book::OrderRef ref;  // where the checked pass had the order
   int64_t price;
   uint32_t qty;
   OpKind kind;
@@ -693,6 +699,7 @@ struct RealStats {
   uint64_t checksum{};  // the feed as applied: the same for every book that follows it
   uint64_t results{};   // digest of the book's answers: the timed pass must repeat it
   std::size_t liveAtEnd{};
+  std::size_t ids{};  // order ids given out are below this
   std::array<std::size_t, kRealOps> ops{};
   std::size_t snapshotAdds{}, clears{}, auctionExecs{}, nonfifoExecs{}, matchedExecs{}, checks{}, maxLive{};
   std::array<std::size_t, kWalkBuckets> walkCount{};  // books with level stats
@@ -710,9 +717,11 @@ struct RealStats {
   std::string error;  // empty: the engine followed the feed exactly
 };
 
-// What the feed says each live order is (keyed by its venue reference, which is also
-// its id in the book); the engine is checked against it.
+// What the feed says each live order is (keyed by its venue reference), and its id and
+// reference in the book; the engine is checked against it.
 struct ExpectedOrder {
+  uint32_t id;
+  stockex::book::OrderRef ref;
   stockex::models::Price price;
   stockex::models::Quantity qty;
   stockex::models::Side side;
@@ -724,7 +733,7 @@ auto checkBook(const Book &book, const LiveOrders &live, std::size_t at) -> std:
   using stockex::models::Side;
   std::optional<stockex::models::Price> bid, ask;
   for (const auto &[venue, e] : live) {
-    const auto view = book.lookupOrder(venue);
+    const auto view = book.lookupOrder(e.ref, e.id);
     if (!view)
       return std::format("check after event {}: order {} is missing", at, venue);
     if (view->price_ != e.price || view->qty_ != e.qty || view->side_ != e.side)
@@ -757,6 +766,7 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
   ResultDigest results;
   ops.clear();
   ops.reserve(ev.size());
+  std::vector<uint64_t> venueOf{0};  // by order id; ids start at 1
   std::size_t nextCheck = checkEvery ? checkEvery : SIZE_MAX;
 
   auto fail = [&](std::size_t i, std::string msg) {
@@ -774,8 +784,8 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
     switch (e.type) {
     case RealEventType::CLEAR:
       for (const auto &[venue, x] : live) {
-        ops.push_back({venue, 0, 0, OpKind::Remove, x.side, kUntimed});
-        results.done(book->removeOrder(venue).has_value());
+        ops.push_back({x.id, x.ref, 0, 0, OpKind::Remove, x.side, kUntimed});
+        results.done(book->removeOrder(x.ref, x.id).has_value());
       }
       live.clear();
       ++st.clears;
@@ -792,15 +802,17 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
         return st;
       }
       const bool snapshot = e.flags & stockex::benchmarks::REAL_FLAG_SNAPSHOT;
-      ops.push_back({e.ref, e.price, e.qty, OpKind::Add, sideOf(e.side), snapshot ? kUntimed : uint8_t{kAdd}});
-      auto r = book->addOrder(e.ref, sideOf(e.side), e.price, e.qty);
-      results.done(r.has_value());
+      const auto id = static_cast<uint32_t>(venueOf.size());
+      venueOf.push_back(e.ref);
+      auto r = book->addOrder(id, sideOf(e.side), e.price, e.qty);
+      results.add(r);
       if (!r) {
         fail(i, std::format("addOrder failed: {} ({} live orders; a larger --config or --max-* option?)",
                             errorName(r.error()), live.size()));
         return st;
       }
-      live.emplace(e.ref, ExpectedOrder{e.price, e.qty, sideOf(e.side)});
+      ops.push_back({id, *r, e.price, e.qty, OpKind::Add, sideOf(e.side), snapshot ? kUntimed : uint8_t{kAdd}});
+      live.emplace(e.ref, ExpectedOrder{id, *r, e.price, e.qty, sideOf(e.side)});
       st.maxRef = std::max(st.maxRef, e.ref);
       st.minRef = std::min(st.minRef, e.ref);
       if (snapshot) {
@@ -855,8 +867,8 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
         return st;
       }
       const RealOp op = e.type == RealEventType::CANCEL ? kCancel : e.type == RealEventType::REDUCE ? kReduce : kExec;
-      ops.push_back({e.ref, 0, e.qty, full ? OpKind::Remove : OpKind::Reduce, x.side, static_cast<uint8_t>(op)});
-      auto r = full ? book->removeOrder(e.ref) : book->reduceOrder(e.ref, e.qty);
+      ops.push_back({x.id, x.ref, 0, e.qty, full ? OpKind::Remove : OpKind::Reduce, x.side, static_cast<uint8_t>(op)});
+      auto r = full ? book->removeOrder(x.ref, x.id) : book->reduceOrder(x.ref, x.id, e.qty);
       results.done(r.has_value());
       if (!r) {
         fail(i, std::format("engine refused it (error {})", std::to_underlying(r.error())));
@@ -885,17 +897,17 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
         fail(i, "MATCH runs past the end of the file");
         return st;
       }
-      ops.push_back({0, e.price, e.qty, OpKind::Match, sideOf(e.side), uint8_t{kMatch}});
+      ops.push_back({0, 0, e.price, e.qty, OpKind::Match, sideOf(e.side), uint8_t{kMatch}});
       const auto m = book->match(sideOf(e.side), e.price, e.qty);
       results.match(m);
       ++st.ops[kMatch];
-      total.mix(hashMatch(m));
+      total.mix(hashMatch(m, venueOf));
 
       // The engine must fill exactly the orders Nasdaq filled, in the same order.
       bool same = m.fills_.size() == n && m.remaining_ == 0;
       for (std::size_t k = 0; same && k < n; ++k) {
         const RealEvent &x = ev[i + 1 + k];
-        same = x.type == RealEventType::EXEC && live.contains(x.ref) && m.fills_[k].orderId_ == x.ref &&
+        same = x.type == RealEventType::EXEC && live.contains(x.ref) && m.fills_[k].orderId_ == live.at(x.ref).id &&
                m.fills_[k].quantity_ == x.qty;
       }
       if (!same) {
@@ -905,7 +917,7 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
           msg += std::format(" [order {} qty {}]", ev[i + 1 + k].ref, ev[i + 1 + k].qty);
         msg += std::format("\n  engine:   ({} fills, {} left)", m.fills_.size(), m.remaining_);
         for (std::size_t k = 0; k < std::min<std::size_t>(m.fills_.size(), 8); ++k)
-          msg += std::format(" [order {} qty {} @ {}]", m.fills_[k].orderId_, m.fills_[k].quantity_,
+          msg += std::format(" [order {} qty {} @ {}]", venueOf[m.fills_[k].orderId_], m.fills_[k].quantity_,
                              m.fills_[k].price_);
         fail(i, msg);
         return st;
@@ -947,30 +959,34 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
   st.checksum = total.h;
   st.results = results.h;
   st.liveAtEnd = live.size();
+  st.ids = venueOf.size();
   return st;
 }
 
 // The timed pass: nothing between two operations but reading the next call, writing two
-// numbers and folding the book's answer into a digest. No table, no allocation, no check.
+// numbers and folding the book's answer into a digest. No allocation, no check.
 //
-// Disturb = true puts back what the replay did before the passes were split: a table of
-// every live order, looked up and updated around each operation (outside the timed part,
-// but in the same caches). Only to measure how much that distorted the results.
+// An operation is what an engine would do for the request: with Table, look the order's
+// reference up by id (or store it) and call the book. Without, the book alone.
 struct PassResult {
   uint64_t results{};
   std::size_t liveAtEnd{};
   int64_t ns{};  // the loop alone, without building the book
 };
 
-template <class Book, class Timer, bool Disturb>
-auto bookPass(const std::vector<BookOp> &ops, RealRecorder *rec, const stockex::book::BookConfig &cfg) -> PassResult {
+template <class Book, class Timer, bool Table>
+auto bookPass(const std::vector<BookOp> &ops, std::size_t ids, RealRecorder *rec,
+              const stockex::book::BookConfig &cfg) -> PassResult {
   auto book = std::make_unique<Book>(cfg);
+  stockex::engine::RefTable table{Table ? ids : 0};
   ResultDigest results;
-  LiveOrders live;
-  LiveOrders::iterator it{};
-  if constexpr (Disturb)
-    live.reserve(4'000'000);
 
+  auto refOf = [&](const BookOp &o) {
+    if constexpr (Table)
+      return table.get(o.id);
+    else
+      return o.ref;
+  };
   auto record = [&](uint8_t op, typename Timer::Reading t0, typename Timer::Reading t1) {
     if (rec && op != kUntimed) {
       const std::size_t n = rec->n[op]++;
@@ -984,38 +1000,32 @@ auto bookPass(const std::vector<BookOp> &ops, RealRecorder *rec, const stockex::
 
   const int64_t begin = monoRawNs();
   for (const BookOp &o : ops) {
-    if constexpr (Disturb)
-      if (o.kind != OpKind::Match)
-        it = live.find(o.ref);
     switch (o.kind) {
     case OpKind::Add: {
       const auto t0 = Timer::start();
-      const auto r = book->addOrder(o.ref, o.side, o.price, o.qty);
+      const auto r = book->addOrder(o.id, o.side, o.price, o.qty);
+      if constexpr (Table)
+        if (r) [[likely]]
+          table.set(o.id, *r);
       const auto t1 = Timer::stop();
       record(o.op, t0, t1);
-      results.done(r.has_value());
-      if constexpr (Disturb)
-        live.emplace(o.ref, ExpectedOrder{o.price, o.qty, o.side});
+      results.add(r);
       break;
     }
     case OpKind::Remove: {
       const auto t0 = Timer::start();
-      const auto r = book->removeOrder(o.ref);
+      const auto r = book->removeOrder(refOf(o), o.id);
       const auto t1 = Timer::stop();
       record(o.op, t0, t1);
       results.done(r.has_value());
-      if constexpr (Disturb)
-        live.erase(it);
       break;
     }
     case OpKind::Reduce: {
       const auto t0 = Timer::start();
-      const auto r = book->reduceOrder(o.ref, o.qty);
+      const auto r = book->reduceOrder(refOf(o), o.id, o.qty);
       const auto t1 = Timer::stop();
       record(o.op, t0, t1);
       results.done(r.has_value());
-      if constexpr (Disturb)
-        it->second.qty -= o.qty;
       break;
     }
     case OpKind::Match: {
@@ -1024,14 +1034,6 @@ auto bookPass(const std::vector<BookOp> &ops, RealRecorder *rec, const stockex::
       const auto t1 = Timer::stop();
       record(o.op, t0, t1);
       results.match(m);
-      if constexpr (Disturb)
-        for (const auto &f : m.fills_) {
-          it = live.find(f.orderId_);
-          if (f.remaining_ == 0)
-            live.erase(it);
-          else
-            it->second.qty = f.remaining_;
-        }
       break;
     }
     }
@@ -1040,8 +1042,7 @@ auto bookPass(const std::vector<BookOp> &ops, RealRecorder *rec, const stockex::
 }
 
 // How long orders live, counted in ids the venue issued meanwhile (every instrument
-// shares the sequence). Decides how a book could index orders by id: a direct table
-// of W slots indexed by id modulo W only works if few orders outlive W ids.
+// shares the sequence).
 auto printAgeReport(const RealStats &st, std::FILE *meta, bool print) -> void {
   std::size_t n = 0;
   for (auto c : st.ageLog2)
@@ -1159,13 +1160,13 @@ auto printWalkReport(const RealStats &st, const RealRecorder *rec, uint64_t over
 
 template <class Book>
 auto runReal(const std::string &path, const std::string &impl, const std::string &prefix, int warmup,
-             const std::string &timer, bool matchMode, std::size_t checkEvery, bool locked, bool disturb,
+             const std::string &timer, bool matchMode, std::size_t checkEvery, bool locked, bool table,
              const std::vector<EventDef> &events, const RunConfig &config) -> int {
   constexpr LevelInfo info = levelInfo<Book>();
   auto feed = loadRealEvents(path);
   const std::size_t eventCount = feed.size();
   const char *mode = matchMode ? "match" : "book";
-  const char *replay = disturb ? "disturbed" : "book only";
+  const char *lookup = table ? "table" : "none";
 
   RealRecorder rec;
   if (info.stats) {
@@ -1196,14 +1197,14 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
   if (timer == "none") {
     PassResult p;
     for (int w = 0; w <= warmup; ++w) {
-      p = disturb ? bookPass<Book, NullTimer, true>(ops, nullptr, config.book)
-                  : bookPass<Book, NullTimer, false>(ops, nullptr, config.book);
+      p = table ? bookPass<Book, NullTimer, true>(ops, st.ids, nullptr, config.book)
+                : bookPass<Book, NullTimer, false>(ops, st.ids, nullptr, config.book);
       if (!same(p))
         return 2;
     }
-    std::println("{} | {} events, {} mode | checksum {:#018x} | timer none, {} | pass {:.1f} ms = {:.2f} ns/op "
+    std::println("{} | {} events, {} mode | checksum {:#018x} | timer none, lookup {} | pass {:.1f} ms = {:.2f} ns/op "
                  "| checks OK: {} | max live {} | matched execs {} | auction execs {} | non-FIFO execs {} | {}",
-                 impl, eventCount, mode, st.checksum, replay, static_cast<double>(p.ns) / 1e6,
+                 impl, eventCount, mode, st.checksum, lookup, static_cast<double>(p.ns) / 1e6,
                  static_cast<double>(p.ns) / static_cast<double>(std::max<std::size_t>(ops.size(), 1)), st.checks, st.maxLive,
                  st.matchedExecs, st.auctionExecs, st.nonfifoExecs, config.text());
     printAgeReport(st, nullptr, true);
@@ -1237,10 +1238,11 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
   const auto slotsBefore = pmc.slots();
 
   auto pass = [&](RealRecorder *r) {
-    if (!events.empty())
-      return bookPass<Book, PmcEventTimer, false>(ops, r, config.book);
-    return disturb ? bookPass<Book, PmcTimer, true>(ops, r, config.book)
-                   : bookPass<Book, PmcTimer, false>(ops, r, config.book);
+    auto run = [&]<class Timer>() {
+      return table ? bookPass<Book, Timer, true>(ops, st.ids, r, config.book)
+                   : bookPass<Book, Timer, false>(ops, st.ids, r, config.book);
+    };
+    return events.empty() ? run.template operator()<PmcTimer>() : run.template operator()<PmcEventTimer>();
   };
   for (int w = 0; w < warmup; ++w)
     if (!same(pass(nullptr)))
@@ -1276,7 +1278,9 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
     std::println(m, "input=real");
     std::println(m, "mode={}", mode);
     std::println(m, "events={}", eventCount);
-    std::println(m, "replay={}", replay);
+    std::println(m, "replay=book only");
+    std::println(m, "lookup={}", lookup);
+    std::println(m, "order_ids={}", st.ids - 1);
     std::println(m, "checksum={:#018x}", st.checksum);
     std::println(m, "results={:#018x}", st.results);
     for (std::size_t k = 0; k < kRealOps; ++k)
@@ -1314,9 +1318,9 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
     ok = false;
   }
 
-  std::println("{} | {} events, {} mode | checksum {:#018x} | timer pmc, {}, resolution {} cycle{}{} | "
+  std::println("{} | {} events, {} mode | checksum {:#018x} | timer pmc, lookup {}, resolution {} cycle{}{} | "
                "overhead {} cycles | core clock {:.3f} GHz | mlock {} | book checks OK: {} | {}",
-               impl, eventCount, mode, st.checksum, replay, resolution, resolution == 1 ? "" : "s",
+               impl, eventCount, mode, st.checksum, lookup, resolution, resolution == 1 ? "" : "s",
                pmc.kernel ? "" : ", user cycles only", overhead, ghz, locked ? "yes" : "NO", st.checks, config.text());
   for (std::size_t k = 0; k < kRealOps; ++k) {
     if (!rec.n[k])
@@ -1332,8 +1336,8 @@ auto usage(const char *argv0) -> int {
   std::println(stderr,
                "usage: {0} <file.events> <book> [--mode book|match] [--config small|standard|large|ipo]\n"
                "                 [--max-orders N] [--max-levels N] [--max-offgrid N] [--check-every N]\n"
-               "                 [--out PREFIX] [--warmup N] [--timer pmc|none] [--events LIST|why] [--disturb]\n"
-               "                 [--cpu N] [--no-mlock]\n"
+               "                 [--out PREFIX] [--warmup N] [--timer pmc|none] [--events LIST|why]\n"
+               "                 [--lookup table|none] [--cpu N] [--no-mlock]\n"
                "       {0} --list          (the books)",
                argv0);
   return 1;
@@ -1361,7 +1365,7 @@ int main(int argc, char **argv) {
   int warmup = 1;
   int cpu = -1;
   bool doMlock = true;
-  bool disturb = false;
+  bool table = true;
   std::vector<EventDef> events;
   std::string timer = "pmc";
   bool matchMode = false;
@@ -1380,8 +1384,12 @@ int main(int argc, char **argv) {
       cpu = std::atoi(argv[++i]);
     else if (a == "--no-mlock")
       doMlock = false;
-    else if (a == "--disturb")
-      disturb = true;
+    else if (a == "--lookup" && i + 1 < argc) {
+      const std::string_view l = argv[++i];
+      if (l != "table" && l != "none")
+        return usage(argv[0]);
+      table = l == "table";
+    }
     else if (a == "--events" && i + 1 < argc) {
       events = parseEvents(argv[++i]);
       if (events.empty()) {
@@ -1435,11 +1443,6 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  if (disturb && !events.empty()) {
-    std::println(stderr, "--events and --disturb cannot be combined");
-    return 1;
-  }
-
   if (cpu >= 0) {
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -1474,7 +1477,7 @@ int main(int argc, char **argv) {
 
   int rc = 1;
   if (!withBook(impl, [&]<class Book>() {
-        rc = runReal<Book>(dataset, impl, prefix, warmup, timer, matchMode, checkEvery, locked, disturb, events, config);
+        rc = runReal<Book>(dataset, impl, prefix, warmup, timer, matchMode, checkEvery, locked, table, events, config);
       }))
     return unknownBook(impl);
   return rc;

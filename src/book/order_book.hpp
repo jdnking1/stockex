@@ -10,7 +10,6 @@
 
 #include "book/concepts.hpp"
 #include "book/config.hpp"
-#include "book/order_index.hpp"
 #include "book/side.hpp"
 #include "book/stats.hpp"
 #include "book/types.hpp"
@@ -23,29 +22,28 @@ template <OrderQueue Q> struct Level {
   Price price_;
   Q orders_;
 
-  Level(Side side, Price price, typename Q::Context &ctx) noexcept : side_{side}, price_{price}, orders_{ctx} {}
+  Level(Side side, Price price, typename Q::Context &ctx) noexcept : side_{side}, price_{price}, orders_{ctx, this} {}
 };
 
 /// A limit order book built from parts:
 ///   Q       the queue of orders at one price (ChunkQueue<N>, ListQueue, ...)
 ///   Levels  how each side finds and orders its levels (Walk, Tree<...>, Ladder<...>);
 ///           Levels::Side<Bid, Level> and Levels::Side<Ask, Level> are the two sides
-///   Index   order id -> the order's queue handle and level (HashIndex, ...)
 ///   Stats   what the book reports about each add (NoStats compiles away)
 ///
-/// The book keeps prices, queues and time priority, nothing else. Order ids are the
-/// caller's (the engine's sequence; the book does not check them), and who sent an
-/// order is the engine's business. An incoming order is the caller's two steps:
-/// match() against the other side, then addOrder() of what is left, under the id the
-/// caller gave the order.
+/// The book keeps prices, queues and time priority, nothing else. It has no table of
+/// order ids: addOrder() returns a reference, and the caller hands it back with the id
+/// to cancel or reduce. The book refuses a reference whose order is gone, so the caller
+/// need not forget the references of filled orders. Ids are the caller's too, and must
+/// not be reused. An incoming order is the caller's two steps: match() against the
+/// other side, then addOrder() of what is left, under the id the caller gave the order.
 ///
 /// Bids and asks are separate structures with the side as a type, so a public call
 /// branches on the side once and everything below it is side-specific code.
-template <OrderQueue Q, class Levels, class Index = HashIndex, class Stats = NoStats> class OrderBook {
+template <OrderQueue Q, class Levels, class Stats = NoStats> class OrderBook {
 public:
   using Queue = Q;
   using LevelPolicy = Levels;
-  using IndexPolicy = Index;
   using StatsType = Stats;
   using Level = book::Level<Q>;
   using BidLevels = typename Levels::template Side<Bid, Level>;
@@ -53,40 +51,33 @@ public:
   static_assert(SideLevels<BidLevels> && SideLevels<AskLevels>);
   static_assert(std::same_as<typename BidLevels::Level, Level> && std::same_as<typename AskLevels::Level, Level>);
 
-  struct Record {
-    typename Q::Handle handle{};
-    Level *level{};
-  };
-  using Orders = typename Index::template Impl<Record>;
-  static_assert(OrderIndexImpl<Orders, Record>);
-
   explicit OrderBook(const BookConfig &cfg = {})
-      : cfg_{cfg}, queues_{cfg}, bids_{cfg}, asks_{cfg}, orders_{cfg}, fills_(cfg.maxMatchEvents) {}
+      : cfg_{cfg}, queues_{cfg}, bids_{cfg}, asks_{cfg}, fills_(cfg.maxMatchEvents) {}
 
   OrderBook(const OrderBook &) = delete;
   OrderBook(OrderBook &&) = delete;
   OrderBook &operator=(const OrderBook &) = delete;
   OrderBook &operator=(OrderBook &&) = delete;
 
-  auto addOrder(OrderId id, Side side, Price price, Quantity quantity) noexcept -> std::expected<void, BookError> {
+  auto addOrder(OrderId id, Side side, Price price, Quantity quantity) noexcept -> std::expected<OrderRef, BookError> {
     return side == Side::BUY ? addOn(bids_, id, price, quantity) : addOn(asks_, id, price, quantity);
   }
 
-  auto removeOrder(OrderId id) noexcept -> std::expected<void, BookError> {
-    const auto pos = orders_.find(id);
-    if (!orders_.found(pos)) [[unlikely]]
+  auto removeOrder(OrderRef ref, OrderId id) noexcept -> std::expected<void, BookError> {
+    const auto h = queues_.find(ref, id);
+    if (!Q::valid(h)) [[unlikely]]
       return std::unexpected(BookError::UnknownOrderId);
-    removeAt(pos);
+    remove(h);
     return {};
   }
 
-  auto reduceOrder(OrderId id, Quantity reduceBy) noexcept -> std::expected<void, BookError> {
-    const auto pos = orders_.find(id);
-    if (!orders_.found(pos)) [[unlikely]]
+  auto reduceOrder(OrderRef ref, OrderId id, Quantity reduceBy) noexcept -> std::expected<void, BookError> {
+    const auto h = queues_.find(ref, id);
+    if (!Q::valid(h)) [[unlikely]]
       return std::unexpected(BookError::UnknownOrderId);
-    BasicOrder *order = Q::get(orders_.get(pos).handle);
+    BasicOrder *order = Q::get(h);
     if (reduceBy >= order->qty_)
-      removeAt(pos);
+      remove(h);
     else
       order->qty_ -= reduceBy;
     return {};
@@ -99,11 +90,12 @@ public:
   // ---------------------------------------------------------------- queries
   // For checks, tools and tests, not hot paths.
 
-  [[nodiscard]] auto lookupOrder(OrderId id) const noexcept -> std::optional<OrderView> {
-    const Record *r = orders_.lookup(id);
-    if (!r)
+  [[nodiscard]] auto lookupOrder(OrderRef ref, OrderId id) const noexcept -> std::optional<OrderView> {
+    const auto h = const_cast<OrderBook *>(this)->queues_.find(ref, id);
+    if (!Q::valid(h))
       return std::nullopt;
-    return OrderView{r->level->side_, r->level->price_, Q::get(r->handle)->qty_};
+    const Level *level = static_cast<const Level *>(Q::owner(h));
+    return OrderView{level->side_, level->price_, Q::get(h)->qty_};
   }
 
   [[nodiscard]] auto bestPrice(Side side) const noexcept -> std::optional<Price> {
@@ -138,7 +130,7 @@ public:
 
 private:
   template <class SideT>
-  auto addOn(SideT &levels, OrderId id, Price price, Quantity quantity) noexcept -> std::expected<void, BookError> {
+  auto addOn(SideT &levels, OrderId id, Price price, Quantity quantity) noexcept -> std::expected<OrderRef, BookError> {
     stats_.beginAdd();
     if (live_ >= cfg_.maxOrders) [[unlikely]]
       return std::unexpected(BookError::OrderCapacityExhausted);
@@ -157,9 +149,8 @@ private:
         levels.erase(level);
       return std::unexpected(BookError::QueueCapacityExhausted);
     }
-    orders_.insert(id, {handle, level});
     ++live_;
-    return {};
+    return queues_.ref(handle);
   }
 
   template <class SideT>
@@ -177,9 +168,6 @@ private:
       order->qty_ -= qty;
       fills_[count++] = {order->orderId_, best->price_, qty, order->qty_};
       if (order->qty_ == 0) {
-        const auto pos = orders_.find(order->orderId_);
-        assert(orders_.found(pos));
-        orders_.erase(pos);
         --live_;
         best->orders_.pop();
         if (best->orders_.empty()) {
@@ -192,16 +180,15 @@ private:
     return {{fills_.data(), count}, remaining, overflow};
   }
 
-  auto removeAt(typename Orders::Pos pos) noexcept -> void {
-    const Record rec = orders_.get(pos);
-    orders_.erase(pos);
+  auto remove(typename Q::Handle h) noexcept -> void {
+    Level *level = static_cast<Level *>(Q::owner(h));
     --live_;
-    rec.level->orders_.remove(rec.handle);
-    if (rec.level->orders_.empty()) {
-      if (rec.level->side_ == Side::BUY)
-        bids_.erase(rec.level);
+    level->orders_.remove(h);
+    if (level->orders_.empty()) {
+      if (level->side_ == Side::BUY)
+        bids_.erase(level);
       else
-        asks_.erase(rec.level);
+        asks_.erase(level);
     }
   }
 
@@ -209,7 +196,6 @@ private:
   typename Q::Context queues_;
   BidLevels bids_;
   AskLevels asks_;
-  Orders orders_;
   std::size_t live_{};
   std::vector<Fill> fills_;
   [[no_unique_address]] Stats stats_;

@@ -11,7 +11,6 @@
 #include "book/levels.hpp"
 #include "book/list_queue.hpp"
 #include "book/order_book.hpp"
-#include "book/order_index.hpp"
 #include "book/stats.hpp"
 
 // The order books the tools can build, by name. This is the one place where parts are
@@ -32,13 +31,11 @@ template <Name N, class Book> struct Entry {
 
 template <std::size_t N> using Chunk = ChunkQueue<N>;
 using List = ListQueue;
-using UMap = StdUnorderedIndex<false>;
-using UMapReserved = StdUnorderedIndex<true>;
 
-/// What the tools use when no book is named (the synthetic data generator).
+/// The book to use when the choice does not matter.
 using DefaultBook = OrderBook<Chunk<128>, Ladder<>>;
 
-// Names: <queue>-<levels>[-<order index>][+stats]. No index in the name: HashIndex.
+// Names: <queue>-<levels>[+stats].
 using Books = std::tuple<
     // the linked-list queue
     Entry<"list-walk", OrderBook<List, Walk>>,
@@ -55,23 +52,13 @@ using Books = std::tuple<
     Entry<"chunk64-tree", OrderBook<Chunk<64>, Tree<>>>,
     Entry<"chunk64-ladder", OrderBook<Chunk<64>, Ladder<>>>,
     Entry<"chunk32-ladder", OrderBook<Chunk<32>, Ladder<>>>,
-    // order index: the standard containers against HashIndex
-    Entry<"list-ladder-umap", OrderBook<List, Ladder<>, UMap>>,
-    Entry<"list-ladder-umap-reserved", OrderBook<List, Ladder<>, UMapReserved>>,
-    Entry<"list-ladder-map", OrderBook<List, Ladder<>, StdMapIndex>>,
-    Entry<"chunk128-ladder-umap", OrderBook<Chunk<128>, Ladder<>, UMap>>,
-    Entry<"chunk128-ladder-umap-reserved", OrderBook<Chunk<128>, Ladder<>, UMapReserved>>,
-    Entry<"chunk128-ladder-map", OrderBook<Chunk<128>, Ladder<>, StdMapIndex>>,
-    Entry<"chunk64-ladder-umap", OrderBook<Chunk<64>, Ladder<>, UMap>>,
-    Entry<"chunk64-ladder-umap-reserved", OrderBook<Chunk<64>, Ladder<>, UMapReserved>>,
-    Entry<"chunk64-ladder-map", OrderBook<Chunk<64>, Ladder<>, StdMapIndex>>,
     // diagnostic books: record what each add did to the levels (costs a little)
-    Entry<"list-walk+stats", OrderBook<List, Walk, HashIndex, LevelStats>>,
-    Entry<"list-ladder+stats", OrderBook<List, Ladder<>, HashIndex, LevelStats>>,
-    Entry<"chunk128-walk+stats", OrderBook<Chunk<128>, Walk, HashIndex, LevelStats>>,
-    Entry<"chunk128-tree+stats", OrderBook<Chunk<128>, Tree<>, HashIndex, LevelStats>>,
-    Entry<"chunk128-ladder+stats", OrderBook<Chunk<128>, Ladder<>, HashIndex, LevelStats>>,
-    Entry<"chunk64-ladder+stats", OrderBook<Chunk<64>, Ladder<>, HashIndex, LevelStats>>>;
+    Entry<"list-walk+stats", OrderBook<List, Walk, LevelStats>>,
+    Entry<"list-ladder+stats", OrderBook<List, Ladder<>, LevelStats>>,
+    Entry<"chunk128-walk+stats", OrderBook<Chunk<128>, Walk, LevelStats>>,
+    Entry<"chunk128-tree+stats", OrderBook<Chunk<128>, Tree<>, LevelStats>>,
+    Entry<"chunk128-ladder+stats", OrderBook<Chunk<128>, Ladder<>, LevelStats>>,
+    Entry<"chunk64-ladder+stats", OrderBook<Chunk<64>, Ladder<>, LevelStats>>>;
 
 template <class F> auto forEach(F &&f) -> void {
   [&]<class... E>(std::tuple<E...> *) {
@@ -109,8 +96,8 @@ template <std::int64_t Max, std::size_t H> struct LevelsInfo<Ladder<NasdaqGrid<M
 };
 
 template <class Book> auto describe() -> std::string {
-  return std::format("queue: {} | levels: {} | index: {}{}", QueueInfo<typename Book::Queue>::text(),
-                     LevelsInfo<typename Book::LevelPolicy>::text(), Book::IndexPolicy::kName,
+  return std::format("queue: {} | levels: {}{}", QueueInfo<typename Book::Queue>::text(),
+                     LevelsInfo<typename Book::LevelPolicy>::text(),
                      Book::StatsType::kEnabled ? " | level stats" : "");
 }
 

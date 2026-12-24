@@ -15,10 +15,10 @@
 
 namespace stockex::book {
 
-/// A slow, obviously correct book with the same interface and the same outcomes as
-/// OrderBook: standard containers, no pools, no tricks. Used to check the real books
-/// (tests, abReplay --verify), never to measure. Capacity limits: only maxOrders and
-/// maxMatchEvents (it has no level or queue pools).
+/// A slow, obviously correct book with the same outcomes as OrderBook: standard
+/// containers, no pools, no tricks, and orders found by id. Used to check the real books
+/// in tests, never to measure. Capacity limits: only maxOrders and maxMatchEvents (it
+/// has no level or queue pools).
 class ReferenceBook {
   struct Order {
     OrderId id;

@@ -4,16 +4,16 @@
 #   scripts/ab_orderbook.sh -r FILES [options]
 #
 #   -a BOOK      variant A (default list-ladder)   BOOK = a name from `abReplay --list`: a book
-#   -b BOOK      variant B (default chunk128-ladder) of the catalog (queue, level structure,
-#                order index), e.g. chunk64-ladder, list-walk, chunk128-ladder-umap.
+#   -b BOOK      variant B (default chunk128-ladder) of the catalog (queue, level structure),
+#                e.g. chunk64-ladder, list-walk.
 #                Use the same book twice for an A/A noise check.
 #   -r FILES     real market data (required): .events files from scripts/mbo_to_events.py,
 #                separated by spaces. Each is first replayed once per book with full
 #                checks against the feed; the A/B rounds only start if both pass.
 #   -C CONFIG    the books' capacities: small, standard (default), large or ipo
 #                (scripts/mbo_data.py profile names the one a day needs; NVDA: large,
-#                an IPO day: ipo). It changes latency too (a larger order index spreads
-#                orders over more memory), so compare books at the same config.
+#                an IPO day: ipo). It can change latency too, so compare books at
+#                the same config.
 #   -m MODE      match = aggressive orders go through match() and must fill
 #                exactly as on the exchange (default); book = executions are applied
 #                as the exchange reported them (use if match mode diverges)
@@ -34,8 +34,8 @@
 #   -e LIST      also count cache misses, page walks and mispredicted branches in every
 #                operation (Zen 5): up to 4 of l2,l3,ram,walk,brn, or `why` = l3,ram,walk,brn.
 #                The report then shows them for the fast, typical and slowest operations.
-#   -E ARGS      extra abReplay arguments for variant B only, e.g. -E --disturb with the
-#                same book twice: what the replay's old bookkeeping cost
+#   -E ARGS      extra abReplay arguments for variant B only, e.g. -E "--lookup none" with
+#                the same book twice: what looking orders up by id costs
 #   -L A,B       names for the two variants in every report, e.g. -L "chunk 128,chunk 64".
 #                Default: the book names when both use the same build, else the
 #                build directory names, else both.

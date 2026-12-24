@@ -26,8 +26,10 @@ Method
   * The two variants are shown by name: from variants.csv written by ab_orderbook.sh
     (its -L option, else the book or build names), or --labels for older results.
 
---plot saves <dataset>.png in the results directory: latency-by-percentile curves,
-the run-to-run spread of p99, and B vs A with 95% CIs. --show also opens them.
+--plot saves two pictures per dataset in the results directory; --show also opens them:
+  <dataset>.png               latency by percentile, run-to-run spread of p99, B vs A with 95% CIs
+  <dataset>-distribution.png  how many ops took how long, all runs together: the body on a
+                              linear scale, and the whole range on a log scale
 
 Needs numpy (and matplotlib for --plot); uses scipy for the exact Mann-Whitney test when available.
 """
@@ -331,6 +333,85 @@ def plot_dataset(ds, names, data, runs_a, runs_b, path, unit, ghz):
         plt.close(fig)
 
 
+HIST_CAP = 1 << 20  # samples above this many units share the last bin
+
+
+def latency_counts(samples):
+    """Ops at each whole cycle (or ns), of one run."""
+    return np.bincount(np.minimum(np.rint(samples), HIST_CAP).astype(np.int64), minlength=HIST_CAP + 1)
+
+
+def count_percentile(cum, q):
+    return int(np.searchsorted(cum, math.ceil(q / 100 * cum[-1])))
+
+
+def plot_distribution(ds, names, hists, path, unit, ghz):
+    """hists: op -> variant -> ops at each latency, summed over runs."""
+    import matplotlib
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update({"font.size": 9, "axes.edgecolor": INK2, "axes.labelcolor": INK,
+                         "xtick.color": INK2, "ytick.color": INK2, "axes.titlecolor": INK,
+                         "axes.spines.top": False, "axes.spines.right": False})
+    ops = [op for op in OPS if op in hists]
+    fig, axes = plt.subplots(len(ops), 2, figsize=(14, 3.3 * len(ops) + 0.9), squeeze=False)
+
+    for row, op in enumerate(ops):
+        cum = {v: np.cumsum(hists[op][v]) for v in ("A", "B")}
+        first = max(1, min(count_percentile(c, 0.01) for c in cum.values()))
+        body = max(count_percentile(c, 99) for c in cum.values())
+        width = max(1, math.ceil(body / 120))
+        linear = np.arange(0, body + width + 1, width)
+        last = max(count_percentile(c, 100) for c in cum.values())
+        # whole-cycle edges, so that no bin falls between two possible values
+        log = np.unique(np.rint(np.geomspace(first, max(last, first + 1) + 1, 90)).astype(np.int64))
+
+        for ax, edges in ((axes[row][0], linear), (axes[row][1], log)):
+            for v in ("A", "B"):
+                c = np.concatenate([[0], cum[v]])
+                share = np.diff(c[np.minimum(edges, HIST_CAP + 1)]) / c[-1] * 100
+                if ax is axes[row][1]:
+                    share = np.where(share > 0, share, np.nan)
+                else:
+                    ax.stairs(share, edges, color=COLOR[v], alpha=0.12, fill=True)
+                ax.stairs(share, edges, color=COLOR[v], linewidth=1.8, label=names[v], baseline=None)
+            ax.grid(True, axis="y", color=GRID, linewidth=0.8)
+            ax.set_axisbelow(True)
+            ax.set_xlabel(f"latency ({unit})")
+            if ghz:
+                sec = ax.secondary_xaxis("top", functions=(lambda c: c / ghz, lambda n: n * ghz))
+                sec.tick_params(labelsize=8)
+                sec.set_xlabel("~ns", color=INK2, fontsize=8)
+
+        ax_l, ax_g = axes[row]
+        ax_l.set_xlim(0, linear[-1])
+        ax_l.set_ylim(bottom=0)
+        ax_l.set_ylabel(f"{op}\n% of ops per {width} {unit if width > 1 else unit.rstrip('s')}")
+        for i, v in enumerate(("A", "B")):  # medians, labelled above the plot area's curves
+            med = count_percentile(cum[v], 50)
+            ax_l.axvline(med, color=COLOR[v], linewidth=1.2, linestyle=(0, (4, 3)))
+            ax_l.annotate(f"median {med}", (0.99, 0.94 - 0.10 * i), xycoords="axes fraction", ha="right",
+                          color=INK, fontsize=8.5)
+            ax_l.plot([0.80, 0.83], [0.955 - 0.10 * i] * 2, transform=ax_l.transAxes, color=COLOR[v],
+                      linewidth=1.2, linestyle=(0, (4, 3)))
+        ax_g.set_xscale("log")
+        ax_g.set_yscale("log")
+        ax_g.set_ylabel("% of ops per bin (log)")
+        if row == 0:
+            ax_l.set_title("Where 99% of the ops land", loc="left", pad=26 if ghz else 8)
+            ax_g.set_title("Whole range, log scales (equal-ratio bins)", loc="left", pad=26 if ghz else 8)
+
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.suptitle(f"{ds}   distribution of latencies, all runs together", x=0.01, ha="left", fontsize=11, color=INK)
+    fig.legend(handles, labels, frameon=False, loc="upper right", ncol=2)
+    fig.tight_layout(rect=(0, 0, 1, 0.985))
+    fig.savefig(path, dpi=130, facecolor="white")
+    if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        plt.close(fig)
+
+
 def fmt_cycles(x):
     return f"{x:,.0f}" if x >= 1000 else f"{x:.1f}"
 
@@ -365,7 +446,7 @@ def main():
     ap.add_argument("--csv", help="also write the comparison table to this CSV file")
     ap.add_argument("--pooled", action="store_true", help="also print pooled percentiles of all samples")
     ap.add_argument("--boot", type=int, default=10000, help="bootstrap resamples (default 10000)")
-    ap.add_argument("--plot", action="store_true", help="save one PNG per dataset in the results directory")
+    ap.add_argument("--plot", action="store_true", help="save two PNGs per dataset in the results directory")
     ap.add_argument("--show", action="store_true", help="also open the plots in a window (implies --plot)")
     ap.add_argument("--labels", help="names for variants A and B, e.g. walk,index (overrides variants.csv)")
     args = ap.parse_args()
@@ -429,6 +510,9 @@ def main():
             replays = {read_meta(p + ".meta").get("replay", "with order table") for p in prefixes}
             if replays != {"book only"}:
                 what.append(f"replay {'/'.join(sorted(replays))}")
+            lookups = {read_meta(p + ".meta").get("lookup") for p in prefixes} - {None, "table"}
+            if lookups:
+                what.append("book alone, no id lookup")
             clock = f", core {clocks[v]:.3f} GHz" if clocks[v] else ""
             print(f"    {v} = {i['label']:<{max(len(na), len(nb))}}   {', '.join(what)}   ({len(prefixes)} runs{clock})")
         if len(units) > 1:
@@ -437,7 +521,7 @@ def main():
         configs = {read_meta(p + ".meta").get("config") for p in pa + pb} - {None}
         if len(configs) > 1:
             print(f"    warning: the books ran at different configs ({', '.join(sorted(configs))}): "
-                  "the order index size alone changes latency")
+                  "the capacities alone can change latency")
         if mlock_off:
             print(f"    warning: {mlock_off} runs without mlockall (page faults possible in timed ops)")
         if min(len(pa), len(pb)) < 5:
@@ -486,6 +570,7 @@ def main():
                           "runs_A": len(a), "runs_B": len(b), "samples_per_run": n_run, "verdict": verdict})
 
         plot_data = {}
+        hists = {}
         for op in OPS:
             if not all(sample_file(p, op) for p in pa + pb):
                 continue
@@ -503,6 +588,8 @@ def main():
                     per[v].append(m)
                     if args.plot and s.size:
                         curves[v].append(percentile_curve(s))
+                        h = hists.setdefault(op, {})
+                        h[v] = h.get(v, 0) + latency_counts(s)
                     if args.pooled:
                         pooled[v].append(s)
             n_run = int(np.median([m["n"] for m in per["A"]])) if per["A"] else 0
@@ -543,7 +630,9 @@ def main():
             png = os.path.join(args.results, f"{ds}.png")
             ghz = clocks["A"] if clocks["A"] and clocks["B"] else None
             plot_dataset(ds, names, plot_data, len(pa), len(pb), png, unit, ghz)
-            print(f"\nplot written to {png}")
+            dist = os.path.join(args.results, f"{ds}-distribution.png")
+            plot_distribution(ds, names, {op: h for op, h in hists.items() if len(h) == 2}, dist, unit, ghz)
+            print(f"\nplots written to {png}\n             and {dist}")
 
     print("\nnoise = run-to-run median absolute deviation. A difference smaller than the noise,"
           "\nor than what an A/A run reports, is not a real effect."

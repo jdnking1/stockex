@@ -21,23 +21,28 @@ struct BasicOrder {
 /// The FIFO of resting orders at one price.
 ///
 /// - Every queue of a book draws its storage from one shared Context, built from the
-///   book's BookConfig.
+///   book's BookConfig. A queue also takes a pointer to its owner (the level).
 /// - push() returns a Handle that the book keeps for the order; valid() tells whether
 ///   the push succeeded (it fails only when the Context is exhausted).
 /// - remove(h) takes out a live order anywhere in the queue. The book only passes
 ///   handles of orders it knows are live: a removed or filled order's handle is
 ///   never used again (its slot may already hold another order).
-/// - get(h) reaches a live order through its handle alone.
+/// - get(h) reaches a live order through its handle alone, owner(h) its queue's owner.
+/// - Context::ref(h) is the order's reference; Context::find(r, id) the handle back, or
+///   an invalid one unless r holds a live order with that id. Any r is safe.
 /// - front()/pop() serve the queue in time priority; front() of an empty queue is
 ///   nullptr.
 template <class Q>
 concept OrderQueue =
     requires(Q q, const Q cq, typename Q::Context &ctx, const BasicOrder &o, typename Q::Handle h,
-             const BookConfig &cfg) {
+             const BookConfig &cfg, OrderRef r, OrderId id) {
       typename Q::Context;
       typename Q::Handle;
       requires std::constructible_from<typename Q::Context, const BookConfig &>;
-      requires std::constructible_from<Q, typename Q::Context &>;
+      requires std::constructible_from<Q, typename Q::Context &, void *>;
+      { ctx.ref(h) } -> std::same_as<OrderRef>;
+      { ctx.find(r, id) } -> std::same_as<typename Q::Handle>;
+      { Q::owner(h) } -> std::same_as<void *>;
       { q.push(o) } -> std::same_as<typename Q::Handle>;
       { Q::valid(h) } -> std::same_as<bool>;
       { q.remove(h) } -> std::same_as<void>;
@@ -68,27 +73,6 @@ concept SideLevels =
       { cl.best() } -> std::same_as<typename L::Level *>;
       { cl.next(level) } -> std::same_as<typename L::Level *>;
       { cl.size() } -> std::same_as<std::size_t>;
-    };
-
-/// Order id -> where the order is. A policy with `template <class Record> class Impl`,
-/// where Impl satisfies OrderIndexImpl. Ids are the caller's: sparse (an engine-wide
-/// sequence shared by every instrument), never kNoOrder, never live twice.
-///
-/// - find(id): a position, found() or not; get(pos) is its record.
-/// - erase(pos): removes a found position (every other position may move).
-/// - insert(id, record): id must not be live.
-/// - lookup(id): the record or nullptr, for const queries.
-template <class I, class Record>
-concept OrderIndexImpl =
-    requires(I i, const I ci, models::OrderId id, const Record &r, typename I::Pos pos, const BookConfig &cfg) {
-      typename I::Pos;
-      requires std::constructible_from<I, const BookConfig &>;
-      { i.find(id) } -> std::same_as<typename I::Pos>;
-      { ci.found(pos) } -> std::same_as<bool>;
-      { i.get(pos) } -> std::same_as<Record &>;
-      { i.erase(pos) } -> std::same_as<void>;
-      { i.insert(id, r) } -> std::same_as<void>;
-      { ci.lookup(id) } -> std::same_as<const Record *>;
     };
 
 } // namespace stockex::book

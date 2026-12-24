@@ -19,15 +19,24 @@ public:
     BasicOrder order;
     Node *prev;
     Node *next;
+    void *owner;  // nullptr: the node is free
   };
   using Handle = Node *;
 
   struct Context : utils::MemoryPool<Node> {
-    explicit Context(std::size_t nodes) : utils::MemoryPool<Node>{nodes} {}
+    explicit Context(std::size_t nodes) : utils::MemoryPool<Node>{nodes} { assert(nodes <= kNoRef); }
     explicit Context(const BookConfig &cfg) : Context{cfg.queueCapacity ? cfg.queueCapacity : cfg.maxOrders} {}
+
+    [[nodiscard]] auto ref(Handle h) const noexcept -> OrderRef { return static_cast<OrderRef>(this->indexOf(h)); }
+    [[nodiscard]] auto find(OrderRef r, OrderId id) noexcept -> Handle {
+      if (r >= this->capacity()) [[unlikely]]
+        return nullptr;
+      Node *n = this->at(r);
+      return n->owner && n->order.orderId_ == id ? n : nullptr;
+    }
   };
 
-  explicit ListQueue(Context &ctx) noexcept : pool_{&ctx} {}
+  explicit ListQueue(Context &ctx, void *owner = nullptr) noexcept : pool_{&ctx}, owner_{owner ? owner : this} {}
 
   ~ListQueue() {
     while (first_)
@@ -44,6 +53,7 @@ public:
     if (!n) [[unlikely]]
       return nullptr;
     n->order = order;
+    n->owner = owner_;
     if (!first_) {
       first_ = n->next = n->prev = n;
     } else {
@@ -57,6 +67,7 @@ public:
   }
 
   [[nodiscard]] static auto valid(Handle h) noexcept -> bool { return h != nullptr; }
+  [[nodiscard]] static auto owner(Handle h) noexcept -> void * { return h->owner; }
 
   auto remove(Handle n) noexcept -> void {
     if (n->next == n) {
@@ -68,6 +79,7 @@ public:
       if (n == first_)
         first_ = n->next;
     }
+    n->owner = nullptr;
     [[maybe_unused]] const bool freed = pool_->free(n);
     assert(freed && "bad free in ListQueue::remove");
   }
@@ -85,6 +97,7 @@ public:
 
 private:
   Context *pool_;
+  void *owner_;
   Node *first_{};
 };
 

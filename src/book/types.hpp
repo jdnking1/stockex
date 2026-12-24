@@ -14,6 +14,11 @@ using models::Side;
 
 inline constexpr OrderId kNoOrder = models::INVALID_ORDER_ID;
 
+/// Where an order rests in its book: addOrder() gives it out, the caller keeps it and
+/// hands it back with the order's id. Any value is safe to pass.
+using OrderRef = std::uint32_t;
+inline constexpr OrderRef kNoRef = ~OrderRef{0};
+
 enum class BookError : std::uint8_t {
   UnknownOrderId,           
   OrderCapacityExhausted,   

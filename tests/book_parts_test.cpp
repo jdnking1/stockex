@@ -13,6 +13,7 @@
 #include <gtest/gtest.h>
 
 #include "book/catalog.hpp"
+#include "engine/ref_table.hpp"
 
 namespace stockex::book {
 namespace {
@@ -111,94 +112,61 @@ TYPED_TEST(QueueTest, PushFailsWhenThePoolIsEmpty) {
   }
 }
 
-// ================================================================ order indexes
-
-struct FakeRecord {
-  std::uint64_t a{};
-  void *b{};
-  auto operator==(const FakeRecord &) const -> bool = default;
-};
-
-template <class I> class IndexTest : public ::testing::Test {};
-using Indexes = ::testing::Types<HashIndex::Impl<FakeRecord>, StdUnorderedIndex<false>::Impl<FakeRecord>,
-                                 StdUnorderedIndex<true>::Impl<FakeRecord>, StdMapIndex::Impl<FakeRecord>>;
-TYPED_TEST_SUITE(IndexTest, Indexes);
-
-static_assert(OrderIndexImpl<HashIndex::Impl<FakeRecord>, FakeRecord> &&
-              OrderIndexImpl<StdMapIndex::Impl<FakeRecord>, FakeRecord>);
-
-// Ids as an engine-wide sequence: increasing with gaps, 64-bit; orders live a random
-// while (most briefly, a few for long). The index is checked against a std::map after
-// every step, and fully at intervals.
-TYPED_TEST(IndexTest, MatchesAMapModel) {
-  BookConfig cfg;
-  cfg.maxOrders = 4'096;  // HashIndex: 8,192 slots, kept up to half full
-  auto index = std::make_unique<TypeParam>(cfg);
-  std::map<OrderId, FakeRecord> model;
-  std::vector<OrderId> live;
-  std::mt19937_64 rng(17);
-  OrderId next = (OrderId{1} << 40) + 3;
-  for (int step = 0; step < 200'000; ++step) {
-    if (live.size() < 4'000 && (rng() % 2 || live.empty())) {
-      const OrderId id = next;
-      next += 1 + rng() % 40;
-      const FakeRecord r{id * 3, reinterpret_cast<void *>(static_cast<std::uintptr_t>(id))};
-      index->insert(id, r);
-      model.emplace(id, r);
-      live.push_back(id);
-    } else {
-      // mostly recent orders leave, sometimes an old one
-      const std::size_t i = rng() % 4 ? live.size() - 1 - rng() % std::min<std::size_t>(live.size(), 16)
-                                       : rng() % live.size();
-      const OrderId id = live[i];
-      auto pos = index->find(id);
-      ASSERT_TRUE(index->found(pos)) << id;
-      ASSERT_EQ(index->get(pos), model.at(id));
-      index->get(pos).a += 1;  // records are writable in place
-      model.at(id).a += 1;
-      index->erase(pos);
-      model.erase(id);
-      live[i] = live.back();
-      live.pop_back();
-      ASSERT_FALSE(index->found(index->find(id)));
-      ASSERT_EQ(index->lookup(id), nullptr);
+// Every live order of several queues sharing a pool is found by its reference and id,
+// with its queue's owner; one that left is not, also when its slot has a new order.
+TYPED_TEST(QueueTest, ReferencesFindLiveOrdersOnly) {
+  typename TypeParam::Context ctx{std::size_t{3'000}};
+  int owners[3];
+  std::unique_ptr<TypeParam> queues[3];
+  for (int k = 0; k < 3; ++k)
+    queues[k] = std::make_unique<TypeParam>(ctx, &owners[k]);
+  struct Known {
+    OrderRef ref;
+    std::size_t queue;
+  };
+  std::map<OrderId, Known> live, gone;
+  std::mt19937_64 rng(4);
+  for (OrderId id = 0; id < 20'000; ++id) {
+    const std::size_t k = rng() % 3;
+    const auto h = queues[k]->push({id, 1});
+    ASSERT_TRUE(TypeParam::valid(h));
+    live[id] = {ctx.ref(h), k};
+    if (live.size() > 1'000) {
+      const auto it = std::next(live.begin(), static_cast<std::ptrdiff_t>(rng() % 50));
+      queues[it->second.queue]->remove(ctx.find(it->second.ref, it->first));
+      gone.insert(*it);
+      live.erase(it);
     }
-    if (step % 10'000 == 0) {
-      for (const auto &[id, r] : model) {
-        const FakeRecord *got = index->lookup(id);
-        ASSERT_NE(got, nullptr) << "step " << step << " id " << id;
-        ASSERT_EQ(*got, r);
-      }
-      for (OrderId probe = next; probe < next + 50; ++probe)
-        ASSERT_EQ(index->lookup(probe), nullptr);
+    if (id % 1'000)
+      continue;
+    std::set<OrderRef> seen;
+    for (const auto &[i, x] : live) {
+      ASSERT_TRUE(seen.insert(x.ref).second);
+      const auto found = ctx.find(x.ref, i);
+      ASSERT_TRUE(TypeParam::valid(found));
+      ASSERT_EQ(TypeParam::get(found)->orderId_, i);
+      ASSERT_EQ(TypeParam::owner(found), &owners[x.queue]);
+      ASSERT_EQ(ctx.ref(found), x.ref);
+      ASSERT_FALSE(TypeParam::valid(ctx.find(x.ref, i + 1)));
     }
+    for (const auto &[i, x] : gone)
+      ASSERT_FALSE(TypeParam::valid(ctx.find(x.ref, i))) << i;
   }
 }
 
-// Ids whose home slots collide in HashIndex: erasing from the middle of a probe chain
-// (and across the end of the table) must keep every other id findable.
-TEST(HashIndexTest, CollidingIdsSurviveErasure) {
-  BookConfig cfg;
-  cfg.maxOrders = 64;  // 128 slots
-  HashIndex::Impl<FakeRecord> index{cfg};
-  for (std::size_t target : {std::size_t{5}, std::size_t{127}}) {  // a middle slot, the last slot
-    std::vector<OrderId> same;
-    for (OrderId id = 1; same.size() < 6; ++id)
-      if (index.home(id) == target)
-        same.push_back(id);
-    for (OrderId id : same)
-      index.insert(id, {id, nullptr});
-    for (std::size_t k : {std::size_t{2}, std::size_t{0}, std::size_t{3}}) {  // middle, first, last of what is left
-      index.erase(index.find(same[k]));
-      same.erase(same.begin() + static_cast<std::ptrdiff_t>(k));
-      for (OrderId id : same) {
-        ASSERT_NE(index.lookup(id), nullptr) << "target " << target << " id " << id;
-        EXPECT_EQ(index.lookup(id)->a, id);
-      }
-    }
-    for (OrderId id : same)
-      index.erase(index.find(id));
-  }
+// ================================================================ id table
+
+TEST(RefTable, KeepsTheReferenceOfEachId) {
+  engine::RefTable table{100};
+  EXPECT_EQ(table.get(5), kNoRef);
+  table.set(5, 77);
+  table.set(99, 0);
+  table.set(0, 3);
+  EXPECT_EQ(table.get(5), 77u);
+  EXPECT_EQ(table.get(99), 0u);
+  EXPECT_EQ(table.get(6), kNoRef);
+  EXPECT_EQ(table.get(100), kNoRef);
+  EXPECT_EQ(table.get(kNoOrder), kNoRef);
 }
 
 // ================================================================ level structures

@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstddef>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 #include "utils.hpp"
@@ -64,12 +65,23 @@ public:
     assert(!memory_block->isFree_ && "Memory block is already free.");
     memory_block->isFree_ = true;
 #endif
-    ptr->~T();
+    // Trivial objects stay readable in a free block: the order queues look there to
+    // refuse a reference to an order that is gone.
+    if constexpr (!std::is_trivially_destructible_v<T>)
+      ptr->~T();
     memory_block->next_ = freeBlockIndex_;
     freeBlockIndex_ = block_index;
     freeBlockCount_++;
     return true;
   }
+
+  [[nodiscard]] auto capacity() const noexcept -> std::size_t { return memory_.size(); }
+
+  [[nodiscard]] auto indexOf(const T *ptr) const noexcept -> std::size_t {
+    return static_cast<std::size_t>(reinterpret_cast<const MemoryBlock *>(ptr) - memory_.data());
+  }
+
+  [[nodiscard]] auto at(std::size_t index) noexcept -> T * { return reinterpret_cast<T *>(&memory_[index].data_); }
 
   MemoryPool(const MemoryPool &) = delete;
   MemoryPool(MemoryPool &&) = delete;

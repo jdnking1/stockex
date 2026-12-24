@@ -34,10 +34,11 @@ public:
   struct Chunk {
     std::array<BasicOrder, N> orders;
     std::array<std::uint64_t, kWords> validityBitmap{};
-    std::size_t highWaterMark{};
-    std::size_t liveCount{};  // set bits in validityBitmap
+    std::uint32_t highWaterMark{};
+    std::uint32_t liveCount{};  // set bits in validityBitmap
     Chunk *next{};
     Chunk *prev{};
+    void *owner{};
 
     Chunk() {};
   };
@@ -52,12 +53,22 @@ public:
   /// chunks are mostly cancelled holes needs more: raise BookConfig::queueCapacity if
   /// adds fail with OrderQueuePoolExhausted.
   struct Context : utils::MemoryPool<Chunk> {
-    explicit Context(std::size_t chunks) : utils::MemoryPool<Chunk>{chunks} {}
+    explicit Context(std::size_t chunks) : utils::MemoryPool<Chunk>{chunks} { assert(chunks <= kNoRef / N); }
     explicit Context(const BookConfig &cfg)
         : Context{cfg.queueCapacity ? cfg.queueCapacity : 2 * cfg.maxLevelsPerSide + 2 * cfg.maxOrders / N} {}
+
+    [[nodiscard]] auto ref(Handle h) const noexcept -> OrderRef {
+      return static_cast<OrderRef>(this->indexOf(h.chunk_) * N + h.index_);
+    }
+    [[nodiscard]] auto find(OrderRef r, OrderId id) noexcept -> Handle {
+      if (r / N >= this->capacity()) [[unlikely]]
+        return {};
+      const Handle h{this->at(r / N), r % N};
+      return isLive(h) && h.chunk_->orders[h.index_].orderId_ == id ? h : Handle{};
+    }
   };
 
-  explicit ChunkQueue(Context &ctx) noexcept : pool_{&ctx} { allocateNewChunk(); }
+  explicit ChunkQueue(Context &ctx, void *owner = nullptr) noexcept : pool_{&ctx}, owner_{owner} { allocateNewChunk(); }
 
   ~ChunkQueue() {
     for (Chunk *c = headChunk_; c != nullptr;) {
@@ -78,7 +89,7 @@ public:
       if (!allocateNewChunk()) [[unlikely]]
         return Handle{nullptr, 0};
     }
-    const auto index = tailChunk_->highWaterMark;
+    const std::size_t index = tailChunk_->highWaterMark;
     tailChunk_->orders[index] = order;
     tailChunk_->validityBitmap[index / kBitsPerWord] |= (1ULL << (index % kBitsPerWord));
     tailChunk_->highWaterMark++;
@@ -88,6 +99,7 @@ public:
   }
 
   [[nodiscard]] static auto valid(Handle h) noexcept -> bool { return h.chunk_ != nullptr; }
+  [[nodiscard]] static auto owner(Handle h) noexcept -> void * { return h.chunk_->owner; }
 
   auto remove(Handle h) noexcept -> void {
     Chunk *chunk = h.chunk_;
@@ -102,7 +114,6 @@ public:
 
   [[nodiscard]] static auto get(Handle h) noexcept -> BasicOrder * { return &h.chunk_->orders[h.index_]; }
 
-  /// True if the handle points at a live order (for checks, not needed by the book).
   [[nodiscard]] static auto isLive(Handle h) noexcept -> bool {
     return h.chunk_ && (h.chunk_->validityBitmap[h.index_ / kBitsPerWord] & (1ULL << (h.index_ % kBitsPerWord)));
   }
@@ -129,6 +140,7 @@ private:
     auto *c = pool_->alloc();
     if (!c) [[unlikely]]
       return false;
+    c->owner = owner_;
     if (headChunk_ == nullptr) {
       headChunk_ = tailChunk_ = c;
     } else {
@@ -192,6 +204,7 @@ private:
   }
 
   Context *pool_;
+  void *owner_;
   Chunk *headChunk_{};
   Chunk *tailChunk_{};
   std::size_t headOrderIndex_{};

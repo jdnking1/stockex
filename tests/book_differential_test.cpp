@@ -11,6 +11,7 @@
 
 #include "book/catalog.hpp"
 #include "book/reference_book.hpp"
+#include "book_by_id.hpp"
 
 namespace stockex::book {
 namespace {
@@ -19,7 +20,7 @@ using enum models::Side;
 
 template <class T> struct ToTypes;
 template <class... E> struct ToTypes<std::tuple<E...>> {
-  using type = ::testing::Types<typename E::type...>;
+  using type = ::testing::Types<ById<typename E::type>...>;
 };
 
 template <class Book> class DifferentialTest : public ::testing::Test {};

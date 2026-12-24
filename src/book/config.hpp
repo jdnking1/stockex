@@ -14,8 +14,7 @@ namespace stockex::book {
 ///   large     NVDA (366,405 live orders, 11,766 levels on one side)
 ///   ipo       an IPO day (ANT: 881,276 live orders)
 struct BookConfig {
-  /// Live orders. Sizes the order index (HashIndex: a table of 2 x this, rounded up
-  /// to a power of two) and the queue pool.
+  /// Live orders. Sizes the queue pool.
   std::size_t maxOrders = 262'144;
 
   /// Live price levels on each side. Bids and asks have their own level storage,
