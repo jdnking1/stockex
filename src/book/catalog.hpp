@@ -33,7 +33,7 @@ template <std::size_t N> using Chunk = ChunkQueue<N>;
 using List = ListQueue;
 
 /// The book to use when the choice does not matter.
-using DefaultBook = OrderBook<Chunk<128>, Ladder<>>;
+using DefaultBook = OrderBook<Chunk<64>, Ladder<>>;
 
 // Names: <queue>-<levels>[+stats].
 using Books = std::tuple<
