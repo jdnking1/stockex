@@ -222,6 +222,8 @@ struct PmcEventTimer : PmcTimer {
   [[gnu::always_inline]] static auto stop() noexcept -> Reading {
     Reading r;
     static_cast<PmcReading &>(r) = PmcTimer::stop();
+    _mm_mfence();
+    _mm_lfence();
     readEvents(r);
     _mm_lfence();
     return r;
@@ -1415,6 +1417,29 @@ auto unknownBook(std::string_view name) -> int {
   return 1;
 }
 
+template <class Timer, class Op>
+auto ramFillsPerOp(std::size_t ramIdx, Op op) -> double {
+  alignas(64) static volatile uint64_t line[8];
+  constexpr int kIters = 100'000;
+  uint64_t total = 0;
+  line[0] = 1;
+
+  for (int i = 0; i < kIters; ++i) {
+    _mm_clflush(const_cast<const uint64_t *>(&line[0]));
+    _mm_mfence();
+
+    const auto a = Timer::start();
+    op(line);
+    const auto b = Timer::stop();
+
+    total += Timer::event(a, b, ramIdx);
+  }
+  return static_cast<double>(total) / kIters;
+}
+
+const auto store = [](volatile uint64_t *p) { p[0] = 42; };
+const auto load  = [](volatile uint64_t *p) { (void)p[0]; };
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1422,6 +1447,30 @@ int main(int argc, char **argv) {
     listBooks();
     return 0;
   }
+
+  if (argc == 2 && std::string_view(argv[1]) == "--check-mem") {
+    auto events = parseEvents("ram");
+    const PmcSetup pmc = openPmc(events);
+
+    if (!pmc.error.empty()) {
+      std::println(stderr, "pmc unavailable: {}", pmc.error);
+      return 3;
+    }
+
+    auto r = ramFillsPerOp<PmcEventTimer>(0, store);
+    auto r2 = ramFillsPerOp<PmcEventTimer>(0, load);
+
+
+    if(r != 1 || r2 != 1) {
+      std::println("load {} store {}, the ram counter is broken.", r2, r);
+      return 3;
+    }
+
+    std::println("load  {}  store {}, ram counter valid", r2, r);
+    
+    return 0;
+  }
+
   if (argc < 3)
     return usage(argv[0]);
 
