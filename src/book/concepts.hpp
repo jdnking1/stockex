@@ -31,7 +31,7 @@ struct BasicOrder {
 /// - Context::ref(h) is the order's reference; Context::find(r, id) the handle back, or
 ///   an invalid one unless r holds a live order with that id. Any r is safe.
 /// - front()/pop() serve the queue in time priority; front() of an empty queue is
-///   nullptr.
+///   nullptr. Call front() right before pop(): a queue may pop the order it returned.
 template <class Q>
 concept OrderQueue =
     requires(Q q, const Q cq, typename Q::Context &ctx, const BasicOrder &o, typename Q::Handle h,

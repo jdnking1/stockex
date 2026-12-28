@@ -7,12 +7,19 @@
 #include <cstdint>
 #include <immintrin.h>
 #include <optional>
+#include <utility>
 
 #include "book/concepts.hpp"
 #include "book/config.hpp"
 #include "utils/memory_pool.hpp"
 
 namespace stockex::book {
+
+/// How a ChunkQueue finds its first live order when it is served.
+enum class HeadScan {
+  AnySize,  // front() and pop() each look for it, over as many bitmap words as the chunk has
+  OneWord   // front() reads the one word of the bitmap, pop() takes out the order front() found
+};
 
 /// Order queue as a list of fixed-size chunks of N order slots. Each chunk has a
 /// validity bitmap: a cancel clears one bit and leaves a hole, so removal from the
@@ -23,10 +30,14 @@ namespace stockex::book {
 /// Invariant: a chunk holding no live order goes back to the pool at once, except a
 /// tail chunk that still has free slots (the next push fills it). Memory is bounded by
 /// the number of live orders, not by how many were ever added behind a resting order.
-template <std::size_t N> class ChunkQueue {
+///
+/// With HeadScan::OneWord, pop() has to follow a front() with no remove() in between, as
+/// it does in OrderBook::match().
+template <std::size_t N, HeadScan Scan = HeadScan::AnySize> class ChunkQueue {
   static_assert(N >= 1, "a chunk holds at least one order");
   static constexpr std::size_t kBitsPerWord = 64;
   static constexpr std::size_t kWords = (N + kBitsPerWord - 1) / kBitsPerWord;
+  static_assert(Scan != HeadScan::OneWord || kWords == 1, "OneWord needs a bitmap of one word");
 
 public:
   static constexpr std::size_t kChunkSize = N;
@@ -128,7 +139,8 @@ public:
   auto pop() noexcept -> void {
     if (empty())
       return;
-    advanceHead();
+    if constexpr (Scan == HeadScan::AnySize)
+      advanceHead();
     remove({headChunk_, headOrderIndex_});
   }
 
@@ -186,6 +198,16 @@ private:
   }
 
   auto advanceHead() noexcept -> void {
+    if constexpr (Scan == HeadScan::OneWord) {
+      // The queue is not empty, so its first chunk has a live order: a chunk without one
+      // is given back at once, and only the last chunk may stay empty.
+      const std::uint64_t live = headChunk_->validityBitmap[0];
+      assert(live != 0 && "a queue with orders starts with a live chunk");
+      if (live == 0)
+        std::unreachable();
+      headOrderIndex_ = static_cast<std::size_t>(std::countr_zero(live));
+      return;
+    }
     while (headChunk_ != nullptr) {
       if (auto next = findNextValidIndexInChunk(); next.has_value()) {
         headOrderIndex_ = *next;

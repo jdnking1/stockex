@@ -12,6 +12,7 @@
 #include "book/list_queue.hpp"
 #include "book/order_book.hpp"
 #include "book/stats.hpp"
+#include "book/tail_list_queue.hpp"
 
 // The order books the tools can build, by name. This is the one place where parts are
 // put together: the bench picks a book by name at runtime, the tests run on every one.
@@ -31,6 +32,9 @@ template <Name N, class Book> struct Entry {
 
 template <std::size_t N> using Chunk = ChunkQueue<N>;
 using List = ListQueue;
+/// The same two queues with one change each, to tell what their design costs from what our code does.
+using ListTail = TailListQueue;
+using Chunk64Word = ChunkQueue<64, HeadScan::OneWord>;
 
 /// The book to use when the choice does not matter.
 using DefaultBook = OrderBook<Chunk<64>, Ladder<>>;
@@ -41,6 +45,7 @@ using Books = std::tuple<
     Entry<"list-walk", OrderBook<List, Walk>>,
     Entry<"list-tree", OrderBook<List, Tree<>>>,
     Entry<"list-ladder", OrderBook<List, Ladder<>>>,
+    Entry<"list-tail-ladder", OrderBook<ListTail, Ladder<>>>,
     // the chunked bitmap queue
     Entry<"chunk128-walk", OrderBook<Chunk<128>, Walk>>,
     Entry<"chunk128-tree", OrderBook<Chunk<128>, Tree<>>>,
@@ -51,6 +56,7 @@ using Books = std::tuple<
     Entry<"chunk128-ladder-h0", OrderBook<Chunk<128>, Ladder<NasdaqGrid<>, 0>>>,
     Entry<"chunk64-tree", OrderBook<Chunk<64>, Tree<>>>,
     Entry<"chunk64-ladder", OrderBook<Chunk<64>, Ladder<>>>,
+    Entry<"chunk64-1word-ladder", OrderBook<Chunk64Word, Ladder<>>>,
     Entry<"chunk32-ladder", OrderBook<Chunk<32>, Ladder<>>>,
     // diagnostic books: record what each add did to the levels (costs a little)
     Entry<"list-walk+stats", OrderBook<List, Walk, LevelStats>>,
@@ -81,8 +87,13 @@ template <class Q> struct QueueInfo;
 template <> struct QueueInfo<ListQueue> {
   static auto text() -> std::string { return "linked list"; }
 };
-template <std::size_t N> struct QueueInfo<ChunkQueue<N>> {
-  static auto text() -> std::string { return std::format("chunks of {}", N); }
+template <> struct QueueInfo<TailListQueue> {
+  static auto text() -> std::string { return "linked list with a tail pointer"; }
+};
+template <std::size_t N, HeadScan Scan> struct QueueInfo<ChunkQueue<N, Scan>> {
+  static auto text() -> std::string {
+    return std::format("chunks of {}{}", N, Scan == HeadScan::OneWord ? ", one-word bitmap" : "");
+  }
 };
 
 template <class L> struct LevelsInfo {

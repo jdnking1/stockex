@@ -26,7 +26,8 @@ struct BookConfig {
   std::size_t maxOffGridLevelsPerSide = 256;
 
   /// Fills one match() can return; a larger sweep stops there and reports overflow.
-  std::size_t maxMatchEvents = 1'000;
+  /// The largest one in the Nasdaq days profiled so far fills 13,858 orders (ANT).
+  std::size_t maxMatchEvents = 16'384;
 
   /// Storage units of the order queues' shared pool (chunks for ChunkQueue, order
   /// nodes for ListQueue). 0: the queue picks a size from the limits above.

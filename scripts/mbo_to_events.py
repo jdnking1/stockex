@@ -22,6 +22,8 @@ What it does with each MBO action
                     show, e.g. minimum quantity or self-match prevention, or a crossed book),
                     the EXEC records are flagged NONFIFO and the first examples are kept in
                     the .json report.
+                    An aggressor side that contradicts the resting orders is corrected (and
+                    counted in the .json report).
   T with side N   execution against hidden liquidity or a cross print: no visible
                   book change, dropped
   M (modify)      not sent by Nasdaq (a replace is C + A); handled anyway: a price
@@ -54,7 +56,7 @@ HEADER = struct.Struct("<8sIIQQ")       # magic, version, record size, count, re
 MAGIC = b"STKXEV01"
 
 F_SNAPSHOT = 1 << 5
-MAX_MATCH_EVENTS = 1000                 # models::MAX_MATCH_EVENTS
+MAX_MATCH_EVENTS = 16_384               # BookConfig::maxMatchEvents (src/book/config.hpp)
 SIDE = {"B": BUY, "A": SELL}
 
 
@@ -142,11 +144,15 @@ class Converter:
     def sweep(self, ts, aggr, execs):
         rest = self.orders[execs[0][0]][0]
         events = []
+        if aggr == rest:
+            # The feed names the resting side as the aggressor. Every order it filled rests on
+            # that side, so the order that took them came from the other one; whether it is a
+            # MATCH is still decided below, by the strict price-time check.
+            self.stats["aggressor_side_corrected_groups"] += 1
+            self.stats["aggressor_side_corrected_execs"] += len(execs)
+            aggr = "A" if rest == "B" else "B"
         if aggr not in SIDE:
             reason = "auction"            # Nasdaq crosses report executions with Trade side N
-        elif rest != ("A" if aggr == "B" else "B"):
-            reason = "nonfifo"
-            self.patterns["aggressor on the resting side"] += 1
         elif len(execs) > MAX_MATCH_EVENTS:
             reason = "too_long"
         else:

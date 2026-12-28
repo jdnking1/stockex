@@ -23,10 +23,14 @@ using models::OrderId;
 // ================================================================ order queues
 
 template <class Q> class QueueTest : public ::testing::Test {};
-using Queues = ::testing::Types<ChunkQueue<1>, ChunkQueue<4>, ChunkQueue<64>, ChunkQueue<128>, ChunkQueue<300>, ListQueue>;
+using Queues = ::testing::Types<ChunkQueue<1>, ChunkQueue<4>, ChunkQueue<64>, ChunkQueue<128>, ChunkQueue<300>, ListQueue,
+                                ChunkQueue<1, HeadScan::OneWord>, ChunkQueue<4, HeadScan::OneWord>,
+                                ChunkQueue<64, HeadScan::OneWord>,
+                                TailListQueue>;
 TYPED_TEST_SUITE(QueueTest, Queues);
 
-static_assert(OrderQueue<ChunkQueue<128>> && OrderQueue<ListQueue>);
+static_assert(OrderQueue<ChunkQueue<128>> && OrderQueue<ListQueue> && OrderQueue<ChunkQueue<64, HeadScan::OneWord>> &&
+              OrderQueue<TailListQueue>);
 
 TYPED_TEST(QueueTest, StartsEmpty) {
   typename TypeParam::Context ctx{std::size_t{16}};
@@ -106,6 +110,7 @@ TYPED_TEST(QueueTest, PushFailsWhenThePoolIsEmpty) {
   while (TypeParam::valid(a.push({static_cast<OrderId>(pushed), 1})))
     ASSERT_LT(++pushed, 1'000u);
   EXPECT_GE(pushed, 1u);
+  ASSERT_NE(a.front(), nullptr);
   a.pop();  // frees a slot (or the chunk once empty)
   if (pushed == 1) {
     EXPECT_TRUE(TypeParam::valid(a.push({99, 1})));

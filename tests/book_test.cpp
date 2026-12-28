@@ -35,6 +35,7 @@ auto smallConfig() -> BookConfig {
   c.maxOrders = 20'000;
   c.maxLevelsPerSide = 2'048;
   c.maxOffGridLevelsPerSide = 2'048;  // the level-order tests use many off-grid prices
+  c.maxMatchEvents = 1'000;            // MatchStopsAtMaxEvents fills up to it
   return c;
 }
 
