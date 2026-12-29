@@ -229,6 +229,12 @@ private:
   }
 
   auto remove(typename Q::Handle h) noexcept -> void {
+    if constexpr (InPlaceRemoval<Q>) {
+      if (Q::removeInPlace(h)) {
+        --live_;
+        return;
+      }
+    }
     Level *level = static_cast<Level *>(Q::owner(h));
     --live_;
     level->orders_.remove(h);

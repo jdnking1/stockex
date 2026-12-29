@@ -63,6 +63,15 @@ concept FillingQueue = OrderQueue<Q> && requires(Q q, Quantity quantity, Price p
   { q.fillPays() } -> std::same_as<bool>;
 };
 
+/// A queue that can take an order out without looking at anything but the order's own
+/// storage. removeInPlace(h) does so if the queue keeps other orders for sure, and returns
+/// true: the level stays, and the book does not have to touch it. Otherwise it changes
+/// nothing and returns false, and the book calls remove(h).
+template <class Q>
+concept InPlaceRemoval = OrderQueue<Q> && requires(typename Q::Handle h) {
+  { Q::removeInPlace(h) } -> std::same_as<bool>;
+};
+
 /// The price levels of one side, best first. It owns the levels' memory: insert()
 /// builds a level (its arguments go to the level's constructor) and erase() destroys
 /// it. Lookup by price and the order of levels are both its business; the book only

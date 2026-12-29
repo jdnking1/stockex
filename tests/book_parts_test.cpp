@@ -14,6 +14,7 @@
 
 #include "book/catalog.hpp"
 #include "engine/ref_table.hpp"
+#include "utils/intrusive_pool.hpp"
 
 namespace stockex::book {
 namespace {
@@ -27,11 +28,12 @@ using Queues = ::testing::Types<ChunkQueue<1>, ChunkQueue<4>, ChunkQueue<64>, Ch
                                 ChunkQueue<1, HeadScan::OneWord>, ChunkQueue<4, HeadScan::OneWord>,
                                 ChunkQueue<64, HeadScan::OneWord>,
                                 SmallFirstQueue<1, 2>, SmallFirstQueue<5, 13>, SmallFirstQueue<13, 61>,
-                                TailListQueue>;
+                                BitmapQueue, TailListQueue>;
 TYPED_TEST_SUITE(QueueTest, Queues);
 
 static_assert(OrderQueue<ChunkQueue<128>> && OrderQueue<ListQueue> && OrderQueue<ChunkQueue<64, HeadScan::OneWord>> &&
               FillingQueue<SmallFirstQueue<13, 61>> && OrderQueue<TailListQueue>);
+static_assert(InPlaceRemoval<BitmapQueue> && !InPlaceRemoval<ChunkQueue<64>> && !InPlaceRemoval<TailListQueue>);
 
 TYPED_TEST(QueueTest, StartsEmpty) {
   typename TypeParam::Context ctx{std::size_t{16}};
@@ -184,6 +186,74 @@ TYPED_TEST(QueueTest, ReferencesFindLiveOrdersOnly) {
       ASSERT_FALSE(TypeParam::valid(ctx.find(x.ref, i))) << i;
   }
 }
+
+// ============================================================ bitmap queue
+
+TEST(BitmapQueue, RemovesInPlaceUnlessTheOrderIsAloneInItsChunk) {
+  BitmapQueue::Context ctx{std::size_t{4}};
+  BitmapQueue q{ctx};
+  const auto a = q.push({1, 10});
+  const auto b = q.push({2, 10});
+  EXPECT_TRUE(BitmapQueue::removeInPlace(a));
+  EXPECT_FALSE(BitmapQueue::isLive(a));
+  EXPECT_FALSE(BitmapQueue::removeInPlace(b));
+  EXPECT_TRUE(BitmapQueue::isLive(b)) << "false: nothing has changed";
+  EXPECT_EQ(q.front()->orderId_, 2u);
+  q.remove(b);
+  EXPECT_TRUE(q.empty());
+}
+
+TEST(BitmapQueue, ReusesTheSlotsAtItsEndInTimeOrder) {
+  BitmapQueue::Context ctx{std::size_t{4}};
+  BitmapQueue q{ctx};
+  const auto a = q.push({1, 10});
+  const auto b = q.push({2, 10});
+  const auto c = q.push({3, 10});
+  const auto stale = ctx.ref(c);
+  q.remove(a);  // a hole in front of 2: not used again
+  q.remove(c);
+  const auto d = q.push({4, 10});
+  EXPECT_EQ(ctx.ref(d), stale);
+  EXPECT_FALSE(BitmapQueue::valid(ctx.find(stale, 3)));
+  EXPECT_TRUE(BitmapQueue::valid(ctx.find(stale, 4)));
+  EXPECT_EQ(q.front()->orderId_, 2u);
+  q.remove(b);
+  EXPECT_EQ(q.front()->orderId_, 4u);
+}
+
+// ========================================================== intrusive pool
+
+struct PoolItem {
+  int value{};
+  PoolItem *next{};
+};
+
+TEST(IntrusivePool, HandsOutEachObjectOnceAndTheLastFreedFirst) {
+  utils::IntrusivePool<PoolItem> pool{3};
+  PoolItem *a = pool.alloc(), *b = pool.alloc(), *c = pool.alloc();
+  EXPECT_EQ(pool.indexOf(a), 0u);
+  EXPECT_EQ(pool.indexOf(b), 1u);
+  EXPECT_EQ(pool.indexOf(c), 2u);
+  EXPECT_EQ(pool.alloc(), nullptr);
+  b->value = 7;
+  pool.free(a);
+  pool.free(b);
+  EXPECT_EQ(b->value, 7) << "a free object stays readable";
+  EXPECT_EQ(pool.alloc(), b);
+  EXPECT_EQ(pool.alloc(), a);
+  EXPECT_EQ(pool.alloc(), nullptr);
+}
+
+#ifndef NDEBUG
+TEST(IntrusivePoolDeathTest, RefusesBadPointersInDebugBuilds) {
+  utils::IntrusivePool<PoolItem> pool{2};
+  PoolItem *a = pool.alloc();
+  pool.free(a);
+  EXPECT_DEATH(pool.free(a), "already free");
+  PoolItem other;
+  EXPECT_DEATH(pool.free(&other), "not an object of this pool");
+}
+#endif
 
 // ================================================================ id table
 
