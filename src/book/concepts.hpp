@@ -52,6 +52,17 @@ concept OrderQueue =
       { Q::get(h) } -> std::same_as<BasicOrder *>;
     };
 
+/// A queue that can fill orders from its front by itself, many at a time, instead of one
+/// front() and pop() per order. The book uses it for long sweeps, on the levels where
+/// fillPays() says that it is faster. fill(quantity, price, out, room) writes at most `room`
+/// fills to `out` and stops when the quantity, the room or the queue runs out. None of the
+/// three is empty when the book calls it.
+template <class Q>
+concept FillingQueue = OrderQueue<Q> && requires(Q q, Quantity quantity, Price price, Fill *out, std::size_t room) {
+  { q.fill(quantity, price, out, room) } -> std::same_as<Filled>;
+  { q.fillPays() } -> std::same_as<bool>;
+};
+
 /// The price levels of one side, best first. It owns the levels' memory: insert()
 /// builds a level (its arguments go to the level's constructor) and erase() destroys
 /// it. Lookup by price and the order of levels are both its business; the book only

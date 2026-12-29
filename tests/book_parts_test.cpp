@@ -26,11 +26,12 @@ template <class Q> class QueueTest : public ::testing::Test {};
 using Queues = ::testing::Types<ChunkQueue<1>, ChunkQueue<4>, ChunkQueue<64>, ChunkQueue<128>, ChunkQueue<300>, ListQueue,
                                 ChunkQueue<1, HeadScan::OneWord>, ChunkQueue<4, HeadScan::OneWord>,
                                 ChunkQueue<64, HeadScan::OneWord>,
+                                SmallFirstQueue<1, 2>, SmallFirstQueue<5, 13>, SmallFirstQueue<13, 61>,
                                 TailListQueue>;
 TYPED_TEST_SUITE(QueueTest, Queues);
 
 static_assert(OrderQueue<ChunkQueue<128>> && OrderQueue<ListQueue> && OrderQueue<ChunkQueue<64, HeadScan::OneWord>> &&
-              OrderQueue<TailListQueue>);
+              FillingQueue<SmallFirstQueue<13, 61>> && OrderQueue<TailListQueue>);
 
 TYPED_TEST(QueueTest, StartsEmpty) {
   typename TypeParam::Context ctx{std::size_t{16}};
@@ -115,6 +116,31 @@ TYPED_TEST(QueueTest, PushFailsWhenThePoolIsEmpty) {
   if (pushed == 1) {
     EXPECT_TRUE(TypeParam::valid(a.push({99, 1})));
   }
+}
+
+// Any number is safe to look up: whatever the reference, an order is only found by its own.
+// The ids have nearly every bit set, so that memory in the middle of a chunk would look like
+// a chunk full of orders to a lookup that did not check.
+TYPED_TEST(QueueTest, NoMadeUpReferenceFindsAnOrder) {
+  typename TypeParam::Context ctx{std::size_t{16}};
+  TypeParam q{ctx};
+  std::vector<std::pair<OrderRef, OrderId>> live;
+  while (live.size() < 100) {
+    const OrderId id = ~OrderId{0} - 1 - live.size();
+    const auto h = q.push({id, 1});
+    if (!TypeParam::valid(h))
+      break;
+    live.emplace_back(ctx.ref(h), id);
+  }
+  ASSERT_FALSE(live.empty());
+  const auto check = [&](OrderRef r) {
+    for (const auto &[ref, id] : live)
+      ASSERT_EQ(TypeParam::valid(ctx.find(r, id)), r == ref) << "reference " << r << ", order at " << ref;
+  };
+  for (OrderRef r = 0; r < 30'000; ++r)
+    ASSERT_NO_FATAL_FAILURE(check(r));
+  for (OrderRef r = kNoRef; r > kNoRef - 200; --r)
+    ASSERT_NO_FATAL_FAILURE(check(r));
 }
 
 // Every live order of several queues sharing a pool is found by its reference and id,

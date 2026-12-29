@@ -136,5 +136,48 @@ TYPED_TEST(DifferentialTest, SameOutcomesAsTheReferenceBook) {
   EXPECT_GT(overflows, 0u) << "some sweeps should hit maxMatchEvents";
 }
 
+// Few prices with long queues full of holes, and matches from one order to all of them:
+// what a book does differently on a long sweep. With limits on the fills of a match below,
+// at and above the point where that starts.
+TYPED_TEST(DifferentialTest, SameLongSweepsAsTheReferenceBook) {
+  for (const std::size_t maxFills : {5, 64, 65, 150, 5'000}) {
+    BookConfig cfg;
+    cfg.maxOrders = 20'000;
+    cfg.maxLevelsPerSide = 64;
+    cfg.maxOffGridLevelsPerSide = 64;
+    cfg.maxMatchEvents = maxFills;
+    cfg.queueCapacity = 20'000;
+    ReferenceBook ref{cfg};
+    auto book = std::make_unique<TypeParam>(cfg);
+    std::mt19937_64 rng(maxFills);
+    std::vector<models::OrderId> known;
+    models::OrderId nextId = 1;
+    std::size_t longest = 0;
+    for (int step = 0; step < 40'000; ++step) {
+      const auto r = rng() % 1'000;
+      if (r < 600 && ref.liveOrders() < 10'000) {
+        const Price p = 100'000'000'000 + static_cast<Price>(rng() % 6) * 10'000'000;
+        const auto qty = static_cast<models::Quantity>(rng() % 100 + 1);
+        ASSERT_TRUE(ref.addOrder(nextId, SELL, p, qty).has_value());
+        ASSERT_TRUE(book->addOrder(nextId, SELL, p, qty).has_value());
+        known.push_back(nextId++);
+      } else if (r < 960 && !known.empty()) {
+        const auto id = known[rng() % known.size()];
+        ASSERT_EQ(ref.removeOrder(id).has_value(), book->removeOrder(id).has_value()) << "step " << step;
+      } else {
+        const Price limit = 100'000'000'000 + static_cast<Price>(rng() % 6) * 10'000'000;
+        const auto qty = static_cast<models::Quantity>(1 + rng() % (std::uint64_t{50} << rng() % 12));
+        auto a = ref.match(BUY, limit, qty);
+        auto b = book->match(BUY, limit, qty);
+        ASSERT_TRUE(sameMatch(a, b)) << "match at step " << step << ", at most " << maxFills << " fills";
+        longest = std::max(longest, a.fills_.size());
+      }
+      ASSERT_EQ(ref.liveOrders(), book->liveOrders()) << "step " << step;
+      ASSERT_EQ(ref.bestPrice(SELL), book->bestPrice(SELL)) << "step " << step;
+    }
+    EXPECT_GE(longest, std::min<std::size_t>(maxFills, 300));
+  }
+}
+
 } // namespace
 } // namespace stockex::book

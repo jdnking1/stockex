@@ -52,7 +52,8 @@ public:
   static_assert(std::same_as<typename BidLevels::Level, Level> && std::same_as<typename AskLevels::Level, Level>);
 
   explicit OrderBook(const BookConfig &cfg = {})
-      : cfg_{cfg}, queues_{cfg}, bids_{cfg}, asks_{cfg}, fills_(cfg.maxMatchEvents) {}
+      : cfg_{cfg}, queues_{cfg}, bids_{cfg}, asks_{cfg}, fills_(cfg.maxMatchEvents),
+        stop_{FillingQueue<Q> ? std::min(kFillsBeforeSweep, cfg.maxMatchEvents) : cfg.maxMatchEvents} {}
 
   OrderBook(const OrderBook &) = delete;
   OrderBook(OrderBook &&) = delete;
@@ -129,6 +130,10 @@ public:
   }
 
 private:
+  /// A match fills this many orders one by one before it hands long levels to a
+  /// FillingQueue. Changing over costs more than 100 cycles, which only a long match wins back.
+  static constexpr std::size_t kFillsBeforeSweep = 64;
+
   template <class SideT>
   auto addOn(SideT &levels, OrderId id, Price price, Quantity quantity) noexcept -> std::expected<OrderRef, BookError> {
     stats_.beginAdd();
@@ -153,30 +158,73 @@ private:
     return queues_.ref(handle);
   }
 
+  template <class SideT> static constexpr bool kBids = std::same_as<SideT, BidLevels>;
+
+  template <class SideT> [[nodiscard]] static auto crosses(const Level *level, Price limit) noexcept -> bool {
+    return level && std::conditional_t<kBids<SideT>, Bid, Ask>::matchable(level->price_, limit);
+  }
+
   template <class SideT>
   auto matchOn(SideT &resting, Price limit, Quantity quantity) noexcept -> MatchResult {
-    using S = std::conditional_t<std::same_as<SideT, BidLevels>, Bid, Ask>;
     Quantity remaining = quantity;
     std::size_t count = 0;
-    const std::size_t maxCount = fills_.size();
-
     Level *best = resting.best();
-    while (remaining > 0 && best && S::matchable(best->price_, limit) && count < maxCount) {
-      BasicOrder *order = best->orders_.front();
-      const Quantity qty = std::min(remaining, order->qty_);
-      remaining -= qty;
-      order->qty_ -= qty;
-      fills_[count++] = {order->orderId_, best->price_, qty, order->qty_};
-      if (order->qty_ == 0) {
-        --live_;
-        best->orders_.pop();
-        if (best->orders_.empty()) {
-          resting.erase(best);
-          best = resting.best();
-        }
+    while (remaining > 0 && crosses<SideT>(best, limit) && count < stop_)
+      fillFront(resting, best, remaining, count);
+
+    if (count == stop_) [[unlikely]] {
+      if constexpr (FillingQueue<Q>)
+        return sweepOn(resting, limit, remaining, count);
+      else
+        return {{fills_.data(), count}, remaining, crosses<SideT>(best, limit)};
+    }
+    return {{fills_.data(), count}, remaining, false};
+  }
+
+  /// Fills the first order of the best level, and moves `best` on if that was the last one there.
+  template <class SideT>
+  [[gnu::always_inline]] auto fillFront(SideT &resting, Level *&best, Quantity &remaining, std::size_t &count) noexcept
+      -> void {
+    BasicOrder *order = best->orders_.front();
+    const Quantity qty = std::min(remaining, order->qty_);
+    remaining -= qty;
+    order->qty_ -= qty;
+    fills_[count++] = {order->orderId_, best->price_, qty, order->qty_};
+    if (order->qty_ == 0) {
+      --live_;
+      best->orders_.pop();
+      if (best->orders_.empty()) {
+        resting.erase(best);
+        best = resting.best();
       }
     }
-    const bool overflow = count == maxCount && best && S::matchable(best->price_, limit);
+  }
+
+  /// The rest of a match that has made `count` fills: a level that is deep enough for it is
+  /// left to its queue's fill(). A function of its own, because nearly all matches are short: they
+  /// never get here, and matchOn() stays as small as without it.
+  template <class SideT>
+  [[gnu::noinline]] auto sweepOn(SideT &resting, Price limit, Quantity remaining, std::size_t count) noexcept
+      -> MatchResult
+    requires FillingQueue<Q>
+  {
+    const std::size_t maxCount = fills_.size();
+    Level *best = resting.best();
+    while (remaining > 0 && crosses<SideT>(best, limit) && count < maxCount) {
+      if (!best->orders_.fillPays()) {
+        fillFront(resting, best, remaining, count);
+        continue;
+      }
+      const Filled f = best->orders_.fill(remaining, best->price_, fills_.data() + count, maxCount - count);
+      remaining = f.remaining;
+      count += f.fills;
+      live_ -= f.removed;
+      if (best->orders_.empty()) {
+        resting.erase(best);
+        best = resting.best();
+      }
+    }
+    const bool overflow = count == maxCount && crosses<SideT>(best, limit);
     return {{fills_.data(), count}, remaining, overflow};
   }
 
@@ -198,6 +246,7 @@ private:
   AskLevels asks_;
   std::size_t live_{};
   std::vector<Fill> fills_;
+  std::size_t stop_;  // fills after which matchOn() ends: the most there can be, or a sweep takes over
   [[no_unique_address]] Stats stats_;
 };
 

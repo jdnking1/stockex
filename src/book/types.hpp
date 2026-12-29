@@ -34,6 +34,12 @@ struct Fill {
   Quantity remaining_;
 };
 
+/// What FillingQueue::fill() did to one queue.
+struct Filled {
+  std::size_t fills;    // written
+  std::size_t removed;  // orders filled completely, which left the queue
+  Quantity remaining;   // of the quantity asked for
+};
 
 struct MatchResult {
   std::span<const Fill> fills_;

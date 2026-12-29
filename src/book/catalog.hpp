@@ -11,6 +11,7 @@
 #include "book/levels.hpp"
 #include "book/list_queue.hpp"
 #include "book/order_book.hpp"
+#include "book/small_first_queue.hpp"
 #include "book/stats.hpp"
 #include "book/tail_list_queue.hpp"
 
@@ -35,6 +36,9 @@ using List = ListQueue;
 /// The same two queues with one change each, to tell what their design costs from what our code does.
 using ListTail = TailListQueue;
 using Chunk64Word = ChunkQueue<64, HeadScan::OneWord>;
+/// A small first chunk per level (13 orders: 256 bytes with its header), then chunks of 61 (1 KB),
+/// and long sweeps filled a chunk at a time.
+using Chunk13Then61 = SmallFirstQueue<13, 61>;
 
 /// The book to use when the choice does not matter.
 using DefaultBook = OrderBook<Chunk<64>, Ladder<>>;
@@ -57,6 +61,7 @@ using Books = std::tuple<
     Entry<"chunk64-tree", OrderBook<Chunk<64>, Tree<>>>,
     Entry<"chunk64-ladder", OrderBook<Chunk<64>, Ladder<>>>,
     Entry<"chunk64-1word-ladder", OrderBook<Chunk64Word, Ladder<>>>,
+    Entry<"chunk13-61-sweep-ladder", OrderBook<Chunk13Then61, Ladder<>>>,
     Entry<"chunk32-ladder", OrderBook<Chunk<32>, Ladder<>>>,
     // diagnostic books: record what each add did to the levels (costs a little)
     Entry<"list-walk+stats", OrderBook<List, Walk, LevelStats>>,
@@ -93,6 +98,12 @@ template <> struct QueueInfo<TailListQueue> {
 template <std::size_t N, HeadScan Scan> struct QueueInfo<ChunkQueue<N, Scan>> {
   static auto text() -> std::string {
     return std::format("chunks of {}{}", N, Scan == HeadScan::OneWord ? ", one-word bitmap" : "");
+  }
+};
+
+template <std::size_t S, std::size_t N> struct QueueInfo<SmallFirstQueue<S, N>> {
+  static auto text() -> std::string {
+    return std::format("a first chunk of {}, then chunks of {}, long sweeps by chunk", S, N);
   }
 };
 
