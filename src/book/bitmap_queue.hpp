@@ -28,6 +28,9 @@ namespace stockex::book {
 ///
 /// The header and the first two orders share a cache line.
 ///
+/// The book fills the rest of a level with fill() once a match has gone deep: one loop over
+/// the orders of a chunk, which writes the chunk's word back once the chunk is done.
+///
 /// Invariant: only the last chunk may hold no live order, so a queue with orders starts
 /// with a chunk that has one. pop() has to follow a front() with no remove() in between,
 /// as it does in OrderBook::match().
@@ -129,9 +132,58 @@ public:
     dropIfDone(head_);
   }
 
+  /// On a shorter queue, fill() costs more than it saves. Only for a queue with orders.
+  [[nodiscard]] auto fillPays() const noexcept -> bool {
+    return head_ != tail_ || std::popcount(head_->live) >= 16;
+  }
+
+  [[nodiscard]] auto fill(Quantity quantity, Price price, Fill *out, std::size_t room) noexcept -> Filled {
+    assert(quantity > 0 && room > 0 && !empty());
+    const Fill *const begin = out;
+    std::size_t partly = 0;  // 1 if the last order keeps some of its quantity
+    do {
+      Chunk *const c = head_;
+      prefetch(c->next);  // all of it: a long sweep needs it next, and only `next` says where it is
+      std::uint64_t live = c->live;
+      const Fill *const first = out;
+      std::uint64_t kept = 0;  // live orders there is no room for
+      if (room < kChunkSize) [[unlikely]] {
+        kept = live;
+        for (std::size_t i = 0; i < room; ++i)
+          kept &= kept - 1;
+        live ^= kept;
+      }
+      do {
+        BasicOrder &order = c->orders[static_cast<std::size_t>(std::countr_zero(live))];
+        if (order.qty_ > quantity) {
+          order.qty_ -= quantity;
+          *out++ = {order.orderId_, price, quantity, order.qty_};
+          quantity = 0;
+          partly = 1;
+          break;
+        }
+        quantity -= order.qty_;
+        *out++ = {order.orderId_, price, order.qty_, 0};
+        live &= live - 1;
+      } while (live != 0 && quantity > 0);
+      room -= static_cast<std::size_t>(out - first);
+      c->live = live | kept;
+      dropIfDone(c);
+    } while (quantity > 0 && room > 0 && !empty());
+    const auto fills = static_cast<std::size_t>(out - begin);
+    return {fills, fills - partly, quantity};
+  }
+
   [[nodiscard]] auto empty() const noexcept -> bool { return head_ == tail_ && (!head_ || head_->live == 0); }
 
 private:
+  static auto prefetch(const Chunk *c) noexcept -> void {
+    if (!c)
+      return;
+    for (std::size_t at = 0; at < sizeof(Chunk); at += alignof(Chunk))
+      __builtin_prefetch(reinterpret_cast<const std::byte *>(c) + at, 1);
+  }
+
   auto append() noexcept -> bool {
     Chunk *c = pool_->alloc();
     if (!c) [[unlikely]]

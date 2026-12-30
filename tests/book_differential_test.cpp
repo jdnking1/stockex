@@ -140,7 +140,7 @@ TYPED_TEST(DifferentialTest, SameOutcomesAsTheReferenceBook) {
 // what a book does differently on a long sweep. With limits on the fills of a match below,
 // at and above the point where that starts.
 TYPED_TEST(DifferentialTest, SameLongSweepsAsTheReferenceBook) {
-  for (const std::size_t maxFills : {5, 64, 65, 150, 5'000}) {
+  for (const std::size_t maxFills : {5, 64, 65, 128, 129, 250, 5'000}) {
     BookConfig cfg;
     cfg.maxOrders = 20'000;
     cfg.maxLevelsPerSide = 64;
