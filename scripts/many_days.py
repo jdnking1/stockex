@@ -31,6 +31,10 @@ import time
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True      # no __pycache__ in the repository
+sys.path.insert(0, str(SCRIPTS))
+import mbo_data  # noqa: E402
+
 ROOT = SCRIPTS.parent
 
 STOCKS = ["NVDA", "TSLA", "AAPL", "QQQ", "CSCO", "EXC", "INTC", "AAL", "MELI"]
@@ -39,6 +43,7 @@ STOCKS = ["NVDA", "TSLA", "AAPL", "QQQ", "CSCO", "EXC", "INTC", "AAL", "MELI"]
 DAYS = ["2026-09-02", "2026-09-29", "2026-10-22", "2026-11-12", "2026-12-11", "2026-12-18"]
 
 CONFIGS = ["small", "standard", "large", "ipo"]
+LONGEST_MATCH = 16_384          # MAX_MATCH_EVENTS of mbo_to_events.py
 
 
 def stem(stock, day):
@@ -49,6 +54,31 @@ def files(data, stock, day):
     s = stem(stock, day)
     return {"dbn": data / f"{s}.mbo.dbn.zst", "events": data / f"{s}.events",
             "json": data / f"{s}.events.json", "profile": data / f"{s}.profile.json"}
+
+
+def ready(f):
+    """Whether a day is converted and profiled, by a version of mbo_to_events.py that does it as today's."""
+    return all(f[k].exists() for k in ("events", "json", "profile")) and not old_events(f)
+
+
+def old_events(f):
+    """The first mbo_to_events.py replayed two kinds of matches as reported: those of more than 1,000 orders,
+    and those where the feed names the wrong side. Files with neither are the same in both versions."""
+    if not f["json"].exists():
+        return False
+    c = json.loads(f["json"].read_text())
+    long = c.get("too_long_groups", 0)
+    return ("aggressor on the resting side" in c.get("nonfifo_patterns", {})
+            or long > 0 and c.get("too_long_execs", 0) <= long * LONGEST_MATCH)
+
+
+def book_config(f):
+    """The smallest config that holds the day with headroom, from the numbers of its profile: what an old
+    profile says itself can be missing, or out of date. ipo if none does."""
+    p = json.loads(f["profile"].read_text())
+    orders, levels = p["max_live_orders"], max(p["max_price_levels_per_side"].values())
+    return next((name for name, most_orders, most_levels in mbo_data.BOOK_CONFIGS
+                 if orders * mbo_data.HEADROOM <= most_orders and levels * mbo_data.HEADROOM <= most_levels), None)
 
 
 def days_of(args):
@@ -66,12 +96,12 @@ def step(cmd, log):
 def convert_day(args, tmp, stock, day):
     f = files(args.data, stock, day)
     name = stem(stock, day)
-    if not (f["events"].exists() and f["json"].exists()):
+    if not (f["events"].exists() and f["json"].exists()) or old_events(f):
         part = tmp / f"{name}.events"
         if err := step([SCRIPTS / "mbo_to_events.py", f["dbn"], "-o", part], tmp / f"{name}.convert.log"):
             return f"conversion failed: {err}"
+        os.replace(part, f["events"])       # then the .json: until it is there, the day is not ready
         os.replace(f"{part}.json", f["json"])
-        os.replace(part, f["events"])
     if not f["profile"].exists():
         part = tmp / f"{name}.profile.json"
         if err := step([SCRIPTS / "mbo_data.py", "profile", f["dbn"], "--json", part], tmp / f"{name}.profile.log"):
@@ -85,7 +115,9 @@ def cmd_prepare(args):
     tmp.mkdir(parents=True, exist_ok=True)
     todo = days_of(args)
     missing = [(s, d) for s, d in todo if not files(args.data, s, d)["dbn"].exists()
-               and not all(files(args.data, s, d)[k].exists() for k in ("events", "json", "profile"))]
+               and not ready(files(args.data, s, d))]
+    if old := [f"{s} {d}" for s, d in todo if old_events(files(args.data, s, d))]:
+        print("converted by an older mbo_to_events.py, to do again: " + ", ".join(old))
     if missing:
         print(f"{len(missing)} days to download into {args.data}: this spends Databento credits "
               "(price: scripts/mbo_data.py cost STOCK DAY...)")
@@ -116,18 +148,18 @@ def cmd_prepare(args):
         if (s, d) in failed:
             print(f"{s:<5} {d}   {failed[(s, d)]}")
             continue
-        c, p = json.loads(f["json"].read_text()), json.loads(f["profile"].read_text())
+        c, p, config = json.loads(f["json"].read_text()), json.loads(f["profile"].read_text()), book_config(f)
         notes = []
         adds = p["actions"].get("A", 0)
         if adds and p["off_tick_prices"] > adds / 1000:
             notes.append(f"{p['off_tick_prices']:,} prices off the cent grid")
-        if not p["book_config"]:
+        if not config:
             notes.append("too big for the named configs with 2x headroom: runs with ipo")
         m, nf = c.get("match_execs", 0), c.get("nonfifo_execs", 0)
         if m + nf and nf > 0.25 * (m + nf):
             notes.append(f"{100 * nf / (m + nf):.0f}% of executions not in price-time order (replayed as reported)")
         print(f"{s:<5} {d}  {c['events_out']:12,} {p['max_live_orders']:12,} {max(p['max_price_levels_per_side'].values()):12,}"
-              f" {c.get('max_execs_per_match', 0):14,}  {p['book_config'] or 'ipo':<9} {'; '.join(notes)}")
+              f" {c.get('max_execs_per_match', 0):14,}  {config or 'ipo':<9} {'; '.join(notes)}")
     if failed:
         sys.exit(f"\n{len(failed)} days failed (run the same command again to retry them)")
     print("\nready: " + getattr(args, "ready", "sudo bench-mode on ab; python3 scripts/many_days.py run --book BOOK; sudo bench-mode off"))
@@ -137,8 +169,6 @@ def cmd_prepare(args):
 def reduce_day(raw, a, b, rounds):
     """The medians over the runs of one comparison: latencies in ns, and what the matches were."""
     import numpy as np
-    sys.dont_write_bytecode = True      # no __pycache__ in the repository
-    sys.path.insert(0, str(SCRIPTS))
     import abstat
 
     with open(raw / "manifest.csv") as f:
@@ -212,9 +242,9 @@ def cmd_run(args):
         names = []
         for d in args.days:
             f = files(args.data, s, d)
-            if not all(f[k].exists() for k in ("events", "json", "profile")):
+            if not ready(f):
                 sys.exit(f"{s} {d} is not ready: python3 scripts/many_days.py prepare")
-            names.append(json.loads(f["profile"].read_text())["book_config"] or "ipo")
+            names.append(book_config(f) or "ipo")
         config[s] = max(names, key=CONFIGS.index)
 
     todo = [(s, d) for s, d in days_of(args) if not (done_dir / f"{stem(s, d)}.json").exists()]

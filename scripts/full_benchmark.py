@@ -281,9 +281,9 @@ def configs_of(args):
     names = {}
     for s, d in PAIRS:
         f = many_days.files(args.data, s, d)
-        if not all(f[k].exists() for k in ("events", "json", "profile")):
+        if not many_days.ready(f):
             sys.exit(f"{s} {d} is not ready: python3 scripts/full_benchmark.py prepare")
-        names.setdefault(s, []).append(json.loads(f["profile"].read_text())["book_config"] or "ipo")
+        names.setdefault(s, []).append(many_days.book_config(f) or "ipo")
     return {s: max(v, key=many_days.CONFIGS.index) for s, v in names.items()}
 
 
