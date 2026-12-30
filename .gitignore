@@ -28,3 +28,4 @@ build*
 *.patch
 perf.data
 data/
+*.txt

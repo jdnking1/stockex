@@ -41,7 +41,7 @@ struct BookConfig {
     return {.maxOrders = 1'048'576, .maxLevelsPerSide = 32'768};
   }
   [[nodiscard]] static constexpr auto ipo() -> BookConfig {
-    return {.maxOrders = 2'097'152, .maxLevelsPerSide = 32'768};
+    return {.maxOrders = 4'194'304, .maxLevelsPerSide = 32'768};
   }
 };
 
