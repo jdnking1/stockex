@@ -41,7 +41,13 @@ using Chunk64Word = ChunkQueue<64, HeadScan::OneWord>;
 /// and long sweeps filled a chunk at a time.
 using Chunk13Then61 = SmallFirstQueue<13, 61>;
 /// Chunks of 64 with no counters: the bitmap says it all, and most cancels end at the chunk.
-using Bitmap64 = BitmapQueue;
+/// A long sweep is filled a chunk at a time (Bitmap64Sweep) or, to tell what that brings, order
+/// by order like any other match (Bitmap64).
+using Bitmap64Sweep = BitmapQueue;
+struct Bitmap64 : BitmapQueue {
+  using BitmapQueue::BitmapQueue;
+  auto fillPays() const noexcept -> bool = delete;  // not a FillingQueue
+};
 
 /// The book to use when the choice does not matter.
 using DefaultBook = OrderBook<Chunk<64>, Ladder<>>;
@@ -65,6 +71,7 @@ using Books = std::tuple<
     Entry<"chunk64-ladder", OrderBook<Chunk<64>, Ladder<>>>,
     Entry<"chunk64-1word-ladder", OrderBook<Chunk64Word, Ladder<>>>,
     Entry<"bitmap64-ladder", OrderBook<Bitmap64, Ladder<>>>,
+    Entry<"bitmap64-sweep-ladder", OrderBook<Bitmap64Sweep, Ladder<>>>,
     Entry<"chunk13-61-sweep-ladder", OrderBook<Chunk13Then61, Ladder<>>>,
     Entry<"chunk32-ladder", OrderBook<Chunk<32>, Ladder<>>>,
     // diagnostic books: record what each add did to the levels (costs a little)
@@ -105,8 +112,11 @@ template <std::size_t N, HeadScan Scan> struct QueueInfo<ChunkQueue<N, Scan>> {
   }
 };
 
-template <> struct QueueInfo<BitmapQueue> {
+template <> struct QueueInfo<Bitmap64> {
   static auto text() -> std::string { return "chunks of 64, bitmap only"; }
+};
+template <> struct QueueInfo<Bitmap64Sweep> {
+  static auto text() -> std::string { return "chunks of 64, bitmap only, long sweeps by chunk"; }
 };
 
 template <std::size_t S, std::size_t N> struct QueueInfo<SmallFirstQueue<S, N>> {

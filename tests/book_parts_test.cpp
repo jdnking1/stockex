@@ -33,6 +33,8 @@ TYPED_TEST_SUITE(QueueTest, Queues);
 
 static_assert(OrderQueue<ChunkQueue<128>> && OrderQueue<ListQueue> && OrderQueue<ChunkQueue<64, HeadScan::OneWord>> &&
               FillingQueue<SmallFirstQueue<13, 61>> && OrderQueue<TailListQueue>);
+static_assert(FillingQueue<catalog::Bitmap64Sweep> && !FillingQueue<catalog::Bitmap64> &&
+              InPlaceRemoval<catalog::Bitmap64>);
 static_assert(InPlaceRemoval<BitmapQueue> && !InPlaceRemoval<ChunkQueue<64>> && !InPlaceRemoval<TailListQueue>);
 
 TYPED_TEST(QueueTest, StartsEmpty) {
@@ -185,6 +187,85 @@ TYPED_TEST(QueueTest, ReferencesFindLiveOrdersOnly) {
     for (const auto &[i, x] : gone)
       ASSERT_FALSE(TypeParam::valid(ctx.find(x.ref, i))) << i;
   }
+}
+
+// ============================================================ filling queues
+
+template <class Q> class FillingQueueTest : public ::testing::Test {};
+using FillingQueues = ::testing::Types<SmallFirstQueue<5, 13>, SmallFirstQueue<13, 61>, BitmapQueue>;
+TYPED_TEST_SUITE(FillingQueueTest, FillingQueues);
+
+// fill() against front() and pop() on a second queue with the same orders and holes: the same
+// fills, for any quantity and any room, and the same queue after it.
+TYPED_TEST(FillingQueueTest, FillsAsOneOrderAtATimeWould) {
+  typename TypeParam::Context ctx{std::size_t{2'000}};
+  TypeParam a{ctx}, b{ctx};
+  std::vector<std::pair<OrderRef, OrderRef>> refs;  // of each id, in a and in b
+  std::mt19937_64 rng(11);
+  std::size_t noRoom = 0, partly = 0, emptied = 0, longest = 0, live = 0;
+  for (int round = 0; round < 4'000; ++round) {
+    for (auto n = live < 300 ? rng() % 150 : 0; n-- > 0; ++live) {
+      const BasicOrder o{refs.size(), static_cast<Quantity>(rng() % 20 + 1)};
+      const auto ha = a.push(o), hb = b.push(o);
+      ASSERT_TRUE(TypeParam::valid(ha) && TypeParam::valid(hb));
+      refs.emplace_back(ctx.ref(ha), ctx.ref(hb));
+    }
+    for (auto n = rng() % 80; n-- > 0 && !refs.empty();) {
+      const OrderId id = refs.size() - 1 - rng() % std::min<std::size_t>(refs.size(), 400);
+      const auto h = ctx.find(refs[id].first, id);
+      if (!TypeParam::valid(h))
+        continue;
+      a.remove(h);
+      b.remove(ctx.find(refs[id].second, id));
+      --live;
+    }
+    if (a.empty())
+      continue;
+
+    const auto quantity = static_cast<Quantity>(1 + rng() % (rng() % 2 ? 100 : 5'000));
+    const std::size_t room = 1 + rng() % (rng() % 2 ? 70 : 400);
+    std::vector<Fill> expected;
+    std::size_t removed = 0;
+    Quantity left = quantity;
+    while (left > 0 && expected.size() < room && !b.empty()) {
+      BasicOrder *o = b.front();
+      const Quantity q = std::min(left, o->qty_);
+      left -= q;
+      o->qty_ -= q;
+      expected.push_back({o->orderId_, 7, q, o->qty_});
+      if (o->qty_ == 0) {
+        b.pop();
+        ++removed;
+      }
+    }
+
+    std::vector<Fill> got(room + 1, Fill{kNoOrder, 0, 0, 0});
+    const Filled f = a.fill(quantity, 7, got.data(), room);
+    ASSERT_EQ(f.fills, expected.size()) << "round " << round;
+    ASSERT_EQ(f.removed, removed) << "round " << round;
+    live -= removed;
+    ASSERT_EQ(f.remaining, left) << "round " << round;
+    for (std::size_t i = 0; i < f.fills; ++i) {
+      ASSERT_EQ(got[i].orderId_, expected[i].orderId_) << "round " << round << ", fill " << i;
+      ASSERT_EQ(got[i].price_, 7);
+      ASSERT_EQ(got[i].quantity_, expected[i].quantity_);
+      ASSERT_EQ(got[i].remaining_, expected[i].remaining_);
+    }
+    ASSERT_EQ(got[room].orderId_, kNoOrder) << "wrote past the room it had";
+    ASSERT_EQ(a.empty(), b.empty());
+    if (!a.empty()) {
+      ASSERT_EQ(a.front()->orderId_, b.front()->orderId_);
+      ASSERT_EQ(a.front()->qty_, b.front()->qty_);
+    }
+    noRoom += left > 0 && !b.empty();
+    partly += f.fills > f.removed;
+    emptied += a.empty();
+    longest = std::max(longest, f.fills);
+  }
+  EXPECT_GT(noRoom, 100u);
+  EXPECT_GT(partly, 100u);
+  EXPECT_GT(emptied, 100u);
+  EXPECT_GT(longest, 130u) << "several chunks in one fill()";
 }
 
 // ============================================================ bitmap queue
