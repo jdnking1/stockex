@@ -51,6 +51,7 @@
 #include <expected>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <immintrin.h>
 #include <memory>
 #include <print>
@@ -701,6 +702,12 @@ constexpr std::size_t kWalkBuckets = 7;
   return b;
 }
 
+// Where the orders of one match lay in the book.
+struct MatchShape {
+  std::size_t orders{}, levels{};
+  std::size_t chunks{};  // 0: the book's queue has no chunks of one size
+};
+
 struct RealStats {
   uint64_t checksum{};  // the feed as applied: the same for every book that follows it
   uint64_t results{};   // digest of the book's answers: the timed pass must repeat it
@@ -720,6 +727,7 @@ struct RealStats {
   std::array<std::size_t, 65> ageLog2{};
   uint64_t minRef{UINT64_MAX}, maxRef{}, maxAge{};
   std::size_t agedAdds{};  // adds after the snapshot (the orders the ages describe)
+  std::array<MatchShape, 3> biggest{};  // the matches that filled the most orders, biggest first
   std::string error;  // empty: the engine followed the feed exactly
 };
 
@@ -935,6 +943,22 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
         fail(i, msg);
         return st;
       }
+      if (n > st.biggest.back().orders) {
+        MatchShape shape{.orders = n};
+        for (std::size_t k = 0; k < n; ++k)
+          shape.levels += k == 0 || m.fills_[k].price_ != m.fills_[k - 1].price_;
+        if constexpr (requires { Book::Queue::kChunkSize; }) {
+          // A reference is chunk * kChunkSize + slot, and a match empties a chunk before the next.
+          std::size_t last = SIZE_MAX;
+          for (std::size_t k = 0; k < n; ++k) {
+            const std::size_t chunk = live.at(ev[i + 1 + k].ref).ref / Book::Queue::kChunkSize;
+            shape.chunks += chunk != last;
+            last = chunk;
+          }
+        }
+        st.biggest.back() = shape;
+        std::ranges::stable_sort(st.biggest, std::ranges::greater{}, &MatchShape::orders);
+      }
       for (std::size_t k = 0; k < n; ++k) {
         const RealEvent &x = ev[i + 1 + k];
         auto it = live.find(x.ref);
@@ -1141,6 +1165,20 @@ auto printAgeReport(const RealStats &st, std::FILE *meta, bool print) -> void {
   }
 }
 
+// How many price levels and chunks the biggest matches went through: compare their time with
+// the row of bestCaseMatch that has as many live orders per chunk.
+auto printBiggestMatches(const RealStats &st) -> void {
+  for (const MatchShape &m : st.biggest) {
+    if (m.orders == 0)
+      return;
+    std::string line = std::format("  big match: {} orders over {} price levels", m.orders, m.levels);
+    if (m.chunks)
+      line += std::format(" and {} chunks, {:.1f} orders per chunk", m.chunks,
+                          static_cast<double>(m.orders) / static_cast<double>(m.chunks));
+    std::println("{}", line);
+  }
+}
+
 // Prints how ADD latency depends on the level walk (books with level stats only).
 auto printWalkReport(const RealStats &st, const RealRecorder *rec, uint64_t overhead, std::FILE *meta,
                      const LevelInfo &info) -> void {
@@ -1265,6 +1303,7 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
                  static_cast<double>(p.ns) / static_cast<double>(std::max<std::size_t>(ops.size(), 1)), st.checks, st.maxLive,
                  st.matchedExecs, st.auctionExecs, st.nonfifoExecs, config.text());
     printAgeReport(st, nullptr, true);
+    printBiggestMatches(st);
     printWalkReport(st, nullptr, 0, nullptr, info);
     return 0;
   }
@@ -1396,6 +1435,7 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
     printOp(kRealOpName[k], rec.n[k], summarize(rec.cycles[k], rec.n[k], overhead), ipc[k], ghz);
   }
   printAgeReport(st, nullptr, true);
+  printBiggestMatches(st);
   printWalkReport(st, &rec, overhead, nullptr, info);
   return ok ? 0 : 1;
 }
