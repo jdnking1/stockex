@@ -132,7 +132,7 @@ public:
 private:
   /// A match fills this many orders one by one before it hands long levels to a
   /// FillingQueue. Changing over costs more than 100 cycles, which only a long match wins back.
-  static constexpr std::size_t kFillsBeforeSweep = 64;
+  static constexpr std::size_t kFillsBeforeSweep = 128;
 
   template <class SideT>
   auto addOn(SideT &levels, OrderId id, Price price, Quantity quantity) noexcept -> std::expected<OrderRef, BookError> {

@@ -38,7 +38,7 @@ BOOK_CONFIGS = [
     ("small", 65_536, 4_096),
     ("standard", 262_144, 16_384),
     ("large", 1_048_576, 32_768),
-    ("ipo", 2_097_152, 32_768),
+    ("ipo", 4_194_304, 32_768),
 ]
 HEADROOM = 2
 MAX_QUANTITY = (1 << 32) - 1    # Quantity = uint32
