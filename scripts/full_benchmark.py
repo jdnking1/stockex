@@ -9,6 +9,10 @@
   sudo bench-mode off
   python3 scripts/full_benchmark.py report      # the summary, and one archive with all the results and profiles
 
+There are two sets of queues. The first compares the designs. The second, with --plan sizes after
+each command, compares one design at chunks of 32, 64, 128 and 256, and what each part of it brings.
+Each has its own results and archive.
+
 On each day every book runs once per round, in random order, so they all share the same baseline.
 Latencies and counters are measured in separate runs. Each run is reduced as soon as it ends and its
 samples are deleted. The groups of days stay apart: the queues were tuned on "first".
@@ -18,8 +22,9 @@ for `prepare`.
 """
 import argparse
 import csv
-import json
+import dataclasses
 import hashlib
+import json
 import os
 import random
 import shutil
@@ -56,14 +61,59 @@ PAIRS = list(GROUP_OF)
 assert len(PAIRS) == sum(map(len, GROUPS.values())), "a day is in two groups"
 
 LIST = "list-ladder"
-BOOKS = {"list": LIST, "improved": "chunk13-61-sweep-ladder", "bitmap64": "bitmap64-ladder",
-         "bitmap64-loop": "bitmap64-sweep-ladder"}
-FIRST_CHUNKS = {"first-chunks": "chunk64-ladder"}
-AGAIN = {"list-again": LIST}        # the list against itself: the noise
 NOISE = set(GROUPS["first"] + GROUPS["ipo"] + [(s, "2026-10-22") for s in many_days.STOCKS])
-
-COUNTERS = GROUPS["first"] + GROUPS["ipo"] + [("NVDA", "2026-11-12")]
+NVDA_LONGEST = ("NVDA", "2026-11-12")   # the day of its biggest match
 EVENTS = "l3,ram,walk,brn"
+BAND = ["n", "cycles", "ins"] + [f"{e}_{x}" for e in EVENTS.split(",") for x in ("mean", "share_with_one")]
+
+
+@dataclasses.dataclass
+class Plan:
+    out: str
+    books: dict                 # on every day
+    counters: list              # the days where the events are counted too
+    against: list               # (book, the one it is compared to) for the report
+    again: dict                 # a second time under another name on the NOISE days: the noise
+    more: dict = dataclasses.field(default_factory=dict)    # on the days of "first" and in the counters
+
+    def all_books(self):
+        return self.books | self.more
+
+    def books_of(self, pair, kind):
+        books = dict(self.books)
+        if kind == "counters" or GROUP_OF[pair] == "first":
+            books |= self.more
+        if kind == "latency" and pair in NOISE:
+            books |= self.again
+        return books
+
+
+PLANS = {
+    "queues": Plan(
+        out="results/full",
+        books={"list": LIST, "improved": "chunk13-61-sweep-ladder", "bitmap64": "bitmap64-ladder",
+               "bitmap64-loop": "bitmap64-sweep-ladder"},
+        more={"first-chunks": "chunk64-ladder"},
+        again={"list-again": LIST},
+        counters=GROUPS["first"] + GROUPS["ipo"] + [NVDA_LONGEST],
+        against=[(x, "list") for x in ("improved", "bitmap64", "bitmap64-loop", "first-chunks", "list-again")]),
+    # The size.. queues share their code, size64 included, so that nothing but the size differs. size64 against
+    # bitmap64-loop, the queue of the engine, is what that shared code costs.
+    "sizes": Plan(
+        out="results/sizes",
+        books={"list": LIST, "first-chunks": "chunk64-ladder", "bitmap64": "bitmap64-ladder",
+               "bitmap64-loop": "bitmap64-sweep-ladder", "loop-from-256": "bitmap64-sweep256-ladder",
+               "size32": "bitmap32-sweep-ladder", "size64": "bitmap64-generic-ladder",
+               "size128": "bitmap128-sweep-ladder", "size256": "bitmap256-sweep-ladder"},
+        again={"list-again": LIST, "size64-again": "bitmap64-generic-ladder"},
+        counters=list(dict.fromkeys(
+            GROUPS["first"] + GROUPS["ipo"] + [NVDA_LONGEST] + [(s, "2026-10-22") for s in many_days.STOCKS]
+            + [(s, "2026-11-24") for s in ("PLUG", "TLT", "SQQQ", "JJSF")])),
+        against=[("size32", "size64"), ("size128", "size64"), ("size256", "size64"), ("size64-again", "size64"),
+                 ("size64", "bitmap64-loop"), ("bitmap64", "first-chunks"), ("bitmap64-loop", "bitmap64"),
+                 ("loop-from-256", "bitmap64-loop")]
+                + [(x, "list") for x in ("bitmap64-loop", "size32", "size64", "size128", "size256", "list-again")]),
+}
 
 BEST_CASE = ["7381", "9016"]        # the biggest matches of SPCX 2026-06-12 and NVDA 2026-11-12
 
@@ -71,18 +121,9 @@ ISO = "1-7,17-23"                   # as in ab_orderbook.sh
 MAX_CLOCK_DRIFT = 0.005
 
 
-def books_of(pair, kind):
-    books = dict(BOOKS)
-    if kind == "counters" or GROUP_OF[pair] == "first":
-        books |= FIRST_CHUNKS
-    if kind == "latency" and pair in NOISE:
-        books |= AGAIN
-    return books
-
-
 def jobs_of(args):
     """(pair, kind, rounds) for all there is to measure."""
-    return ([(p, "latency", args.rounds) for p in PAIRS] + [(p, "counters", args.counter_rounds) for p in COUNTERS])
+    return ([(p, "latency", args.rounds) for p in PAIRS] + [(p, "counters", args.counter_rounds) for p in args.plan.counters])
 
 
 def result_file(out, pair, kind):
@@ -94,17 +135,17 @@ def cmd_plan(args):
         stocks = list(dict.fromkeys(s for s, _ in pairs))
         days = list(dict.fromkeys(d for _, d in pairs))
         print(f"{g:<8} {len(pairs):3} days   {', '.join(stocks)}\n{'':<8} {'':3}        {', '.join(days)}")
-    runs = sum(len(books_of(p, k)) * r for p, k, r in jobs_of(args))
+    runs = sum(len(args.plan.books_of(p, k)) * r for p, k, r in jobs_of(args))
     print(f"\n{len({s for s, _ in PAIRS})} stocks and funds, {len(PAIRS)} days in all, {runs:,} runs")
-    print("books:    " + ", ".join(f"{k} = {v}" for k, v in (BOOKS | FIRST_CHUNKS).items()))
-    print(f"noise:    the list against itself on {len(NOISE)} days")
-    print(f"counters: {EVENTS} on {len(COUNTERS)} days")
+    print("books:    " + ", ".join(f"{k} = {v}" for k, v in args.plan.all_books().items()))
+    print(f"noise:    {', '.join(args.plan.again)} on {len(NOISE)} days")
+    print(f"counters: {EVENTS} on {len(args.plan.counters)} days")
 
 
 def cmd_prepare(args):
     many_days.cmd_prepare(argparse.Namespace(
         data=args.data, pairs=PAIRS, stocks=list(dict.fromkeys(s for s, _ in PAIRS)), jobs=args.jobs, yes=args.yes,
-        ready="sudo bench-mode on ab; python3 scripts/full_benchmark.py trial"))
+        ready="sudo bench-mode on ab; python3 scripts/full_benchmark.py trial" + args.flags))
 
 
 # ---------------------------------------------------------------- one run
@@ -126,9 +167,23 @@ def replay(args, cmd, log):
         return subprocess.run([str(c) for c in cmd], stdout=f, stderr=subprocess.STDOUT, cwd=ROOT).returncode
 
 
-def big_matches(log):
-    """What abReplay says about the biggest matches (books whose queue has chunks of one size)."""
-    return [x.strip() for x in Path(log).read_text().splitlines() if x.startswith(("  big match", "    chunks by orders"))]
+def layout(log):
+    """What abReplay says about where the orders lie: how full the chunks are through the day, and in the
+    biggest matches."""
+    return [x.strip() for x in Path(log).read_text().splitlines()
+            if x.startswith(("  live book", "  big match", "    chunks by orders"))]
+
+
+def follow_feed(args, books, pair, config, logs):
+    """Each book against the feed, untimed. Returns what layout() finds for each."""
+    out = {}
+    for label, book in books.items():
+        log = logs / f"check_{label}.log"
+        if rc := replay(args, [args.replay, many_days.files(args.data, *pair)["events"], book, "--mode", "match", "--config",
+                               config, "--timer", "none", "--check-every", 1_000_000, "--no-mlock"], log):
+            raise Failed(f"{book} does not follow the feed (exit code {rc}), see {log}")
+        out[label] = layout(log)
+    return out
 
 
 def one_run(args, events, book, config, prefix, counters):
@@ -159,6 +214,9 @@ def one_run(args, events, book, config, prefix, counters):
         out["ops"][op] = {"n": n} | {k: v / ghz for k, v in m.items()}
         out["ops"][op] |= {k: float(meta[f"{k}.{op}"]) for k in ("ins_mean", "ins_slow1", "ipc", "ipc_slow1") if f"{k}.{op}" in meta}
         out["day_ns"] += out["ops"][op]["mean"] * n
+        if counters:
+            out["ops"][op]["bands"] = {k.removeprefix(f"band.{op}."): [float(x) for x in v.split(",")]
+                                       for k, v in meta.items() if k.startswith(f"band.{op}.")}
     if m := abstat.load_matches([prefix], "cycles"):
         out["matches"] = {"lat": m["lat"][0].astype(np.float32), "orders": m["orders"], "levels": m["levels"],
                           "extras": {k: v[0].astype(np.float32) for k, v in m["extras"].items()}}
@@ -188,7 +246,9 @@ def put_together(runs):
     for label, rs in runs.items():
         ops = {}
         for op, first in rs[0]["ops"].items():
-            ops[op] = {k: med([r["ops"][op][k] for r in rs]) for k in first if k != "n"} | {"n": first["n"]}
+            ops[op] = {k: med([r["ops"][op][k] for r in rs]) for k in first if k not in ("n", "bands")} | {"n": first["n"]}
+            if "bands" in first:        # from the fastest operations to the slowest: BAND
+                ops[op]["bands"] = {k: [round(med(v), 5) for v in zip(*(r["ops"][op]["bands"][k] for r in rs))] for k in first["bands"]}
             ops[op]["runs"] = {k: [round(r["ops"][op][k], 3) for r in rs] for k in ("mean", "p99.9", "max")}
         out["books"][label] = {"ops": ops, "day_ns": med([r["day_ns"] for r in rs]),
                                "day_ns_runs": [round(r["day_ns"]) for r in rs]}
@@ -226,22 +286,14 @@ def put_together(runs):
 def measure(args, pair, kind, rounds, config):
     stock, day = pair
     events = many_days.files(args.data, stock, day)["events"]
-    books = books_of(pair, kind)
+    books = args.plan.books_of(pair, kind)
     raw = args.out / "raw" / f"{many_days.stem(stock, day)}-{kind}"
     shutil.rmtree(raw, ignore_errors=True)
     raw.mkdir(parents=True)
 
-    big = {}
-    if kind == "latency":       # each book against the feed, untimed; `counters` days were checked there
-        for label, book in books.items():
-            if label in AGAIN:
-                continue
-            log = raw / f"check_{label}.log"
-            if rc := replay(args, [args.replay, events, book, "--mode", "match", "--config", config, "--timer", "none",
-                                   "--check-every", 1_000_000, "--no-mlock"], log):
-                raise Failed(f"{book} does not follow the feed (exit code {rc}), see {log}")
-            if lines := big_matches(log):
-                big[label] = lines
+    where = {}
+    if kind == "latency":       # `counters` days were checked there
+        where = follow_feed(args, {k: v for k, v in books.items() if k not in args.plan.again}, pair, config, raw)
 
     runs = {label: [] for label in books}
     for r in range(1, rounds + 1):
@@ -251,8 +303,10 @@ def measure(args, pair, kind, rounds, config):
     out = {"stock": stock, "day": day, "group": GROUP_OF[pair], "kind": kind, "config": config, "rounds": rounds,
            "names": books, "abReplay": args.sha, "git": args.git}
     out |= put_together(runs)
-    if big:
-        out["big_matches"] = big
+    if kind == "counters":
+        out["band"] = BAND
+    if where:
+        out["layout"] = where
     return out
 
 
@@ -272,7 +326,7 @@ def check_build(args):
     args.git = git("rev-parse", "HEAD")
     args.sha = hashlib.sha256(args.replay.read_bytes()).hexdigest()
     known = set(subprocess.run([str(args.replay), "--list"], capture_output=True, text=True).stdout.split())
-    if missing := set((BOOKS | FIRST_CHUNKS).values()) - known:
+    if missing := set((args.plan.all_books() | args.plan.again).values()) - known:
         sys.exit(f"{args.replay} has no book {', '.join(sorted(missing))}")
 
 
@@ -289,7 +343,7 @@ def configs_of(args):
 
 def work(args, pair, kind, rounds):
     """What a job costs, about: bytes of events replayed."""
-    return many_days.files(args.data, *pair)["events"].stat().st_size * len(books_of(pair, kind)) * rounds
+    return many_days.files(args.data, *pair)["events"].stat().st_size * len(args.plan.books_of(pair, kind)) * rounds
 
 
 def start(args):
@@ -323,23 +377,28 @@ def cmd_trial(args):
     config, stop = start(args)
     by_size = sorted(PAIRS, key=lambda p: many_days.files(args.data, *p)["events"].stat().st_size)
     pair = by_size[len(by_size) // 2]       # neither tiny, which would mostly time the pauses, nor long
-    print(f"trial: {pair[0]} {pair[1]}, 2 rounds of {len(books_of(pair, 'latency'))} books", flush=True)
+    full = GROUPS["ipo"][0]                 # the most live orders: does every pool have room for them?
+    print(f"trial: {pair[0]} {pair[1]}, 2 rounds of {len(args.plan.books_of(pair, 'latency'))} books", flush=True)
     t = time.time()
     try:
         r = measure(args, pair, "latency", 2, config[pair[0]])
+        took = time.time() - t
+        print(f"and every book once on {full[0]} {full[1]}, not timed ...", flush=True)
+        where = follow_feed(args, args.plan.all_books(), full, config[full[0]], args.out)
     except Failed as e:
         sys.exit(f"FAILED: {e}")
     finally:
         stop.set()
-    took = time.time() - t
-    n = 2 * len(books_of(pair, "latency"))
+    n = 2 * len(args.plan.books_of(pair, "latency"))
     per_byte = max(took - n * args.pause, 0) / work(args, pair, "latency", 2)
     todo = jobs_of(args)
-    total = sum(work(args, *j) * per_byte + len(books_of(j[0], j[1])) * j[2] * args.pause for j in todo)
+    total = sum(work(args, *j) * per_byte + len(args.plan.books_of(j[0], j[1])) * j[2] * args.pause for j in todo)
     for label, b in r["books"].items():
         print(f"  {label:<14} whole day {b['day_ns'] / 1e6:8.1f} ms   slowest match {b['ops'].get('MATCH', {}).get('max', 0):8.0f} ns")
+    for label, lines in where.items():
+        print(f"  {label:<14} {full[0]} {next((x for x in lines if x.startswith('live book, fullest')), 'ok')}")
     print(f"it works ({took:.0f} s). All of it, with {args.rounds} rounds: very roughly {minutes(total)}.\n"
-          "next: python3 scripts/full_benchmark.py run")
+          f"next: python3 scripts/full_benchmark.py run{args.flags}")
 
 
 def cmd_run(args):
@@ -390,19 +449,19 @@ def cmd_run(args):
         stop.set()
     if failed:
         sys.exit(f"\n{len(failed)} failed (run the same command again to retry them):\n  " + "\n  ".join(failed))
-    print("\nall done: sudo bench-mode off; python3 scripts/full_benchmark.py report")
+    print("\nall done: sudo bench-mode off; python3 scripts/full_benchmark.py report" + args.flags)
 
 
 # ---------------------------------------------------------------- report
-def against_list(r, label):
-    """One book against the list on one day, in the shape many_days.day_row takes."""
-    a, b = r["books"]["list"], r["books"][label]
+def against(r, label, other):
+    """One book against another on one day, in the shape many_days.day_row takes."""
+    a, b = r["books"][other], r["books"][label]
     x = {"stock": r["stock"], "day": r["day"], "day_ns": {"A": a["day_ns"], "B": b["day_ns"]},
          "ops": {op: {"A": a["ops"][op], "B": b["ops"][op]} for op in a["ops"]}}
     row = many_days.day_row(x)
     if "matches" in r:
         m = r["matches"]
-        row |= {"largest_match": m["largest"], "matches": m["n"], "slowest_fills_a": m["slowest"]["list"]["orders"],
+        row |= {"largest_match": m["largest"], "matches": m["n"], "slowest_fills_a": m["slowest"][other]["orders"],
                 "slowest_fills_b": m["slowest"][label]["orders"]}
     return row
 
@@ -454,13 +513,13 @@ def cmd_report(args):
         sys.exit("these results come from more than one build")
     rows = []
     for g, pairs in GROUPS.items():
-        for label in [x for x in (BOOKS | FIRST_CHUNKS | AGAIN) if x != "list"]:
-            mine = [against_list(r, label) for r in results if r["group"] == g and label in r["books"]]
+        for label, other in args.plan.against:
+            mine = [against(r, label, other) for r in results if r["group"] == g and {label, other} <= r["books"].keys()]
             if not mine:
                 continue
-            rows += [{"group": g, "book": label} | x for x in mine]
+            rows += [{"group": g, "book": label, "against": other} | x for x in mine]
             stocks = [s for s in dict.fromkeys(s for s, _ in pairs) if any(x["stock"] == s for x in mine)]
-            print(f"\n== {g}: {label} against list, median day [best, worst day], days won. Negative: {label} is faster.\n")
+            print(f"\n== {g}: {label} against {other}, median day [best, worst day], days won. Negative: {label} is faster.\n")
             many_days.table(mine, stocks, [("whole day", "day_pct", "%"), ("average add", "add_mean_pct", "%"),
                                            ("average cancel", "cancel_mean_pct", "%"), ("average match", "match_mean_pct", "%")])
             print()
@@ -488,7 +547,8 @@ def main():
     for name in commands:
         p = sub.add_parser(name)
         p.add_argument("--data", type=Path, default=Path("data"))
-        p.add_argument("--out", type=Path, default=Path("results/full"))
+        p.add_argument("--plan", choices=PLANS, default="queues", help="which queues: the designs, or the sizes (default queues)")
+        p.add_argument("--out", type=Path, help="default: " + " or ".join(f"{x.out} ({k})" for k, x in PLANS.items()))
         p.add_argument("--rounds", type=int, default=10, help="runs of every book on every day (default 10)")
         p.add_argument("--counter-rounds", type=int, default=5, help="the same for the counters (default 5)")
         if name == "prepare":
@@ -501,6 +561,9 @@ def main():
             p.add_argument("--launch", choices=("bench", "plain"), default="bench", help="as ab_orderbook.sh -l")
             p.add_argument("--allow-dirty", action="store_true", help="measure code that is not committed")
     args = ap.parse_args()
+    args.flags = "" if args.plan == "queues" else f" --plan {args.plan}"
+    args.plan = PLANS[args.plan]
+    args.out = args.out or Path(args.plan.out)
     for k in ("data", "out", "build"):
         if hasattr(args, k):
             setattr(args, k, getattr(args, k).resolve())
