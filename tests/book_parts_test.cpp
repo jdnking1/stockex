@@ -362,7 +362,10 @@ TEST(IntrusivePoolDeathTest, RefusesBadPointersInDebugBuilds) {
 // ================================================================ id table
 
 TEST(RefTable, KeepsTheReferenceOfEachId) {
-  engine::RefTable table{100};
+  // volatile: GCC 16 knows that the table takes 400 bytes but not that get() refuses id 100, and
+  // warns about a read that never happens (-Warray-bounds)
+  const volatile std::size_t ids = 100;
+  engine::RefTable table{ids};
   EXPECT_EQ(table.get(5), kNoRef);
   table.set(5, 77);
   table.set(99, 0);

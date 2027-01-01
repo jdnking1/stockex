@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #include "book/concepts.hpp"
 #include "book/config.hpp"
@@ -139,7 +140,14 @@ public:
     if (empty())
       return nullptr;
     const std::size_t at = firstWord(*head_);
-    return &head_->orders[at * kBits + static_cast<std::size_t>(std::countr_zero(word(*head_, at)))];
+    const std::uint64_t live = word(*head_, at);
+    assert(live != 0 && "a queue with orders starts with a chunk that has one");
+    // The compiler cannot know this. In a chunk smaller than the word, GCC 14 follows the case
+    // where it is 0, sees slot 64, and warns (-Warray-bounds).
+    if constexpr (N < 64)
+      if (live == 0)
+        std::unreachable();
+    return &head_->orders[at * kBits + static_cast<std::size_t>(std::countr_zero(live))];
   }
 
   auto pop() noexcept -> void {
