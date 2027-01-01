@@ -706,6 +706,23 @@ constexpr std::size_t kWalkBuckets = 7;
 struct MatchShape {
   std::size_t orders{}, levels{};
   std::size_t chunks{};  // 0: the book's queue has no chunks of one size
+  // Chunks by the orders the match filled in them: 1, 2, 3-4, 5-8, 9-16, 17-32, 33-64, 65-128, 129-256, more.
+  static constexpr std::array kFilledUpTo{1, 2, 4, 8, 16, 32, 64, 128, 256};
+  std::array<std::size_t, kFilledUpTo.size() + 1> chunksByOrders{};
+
+  auto addChunk(std::size_t filled) -> void {
+    ++chunks;
+    std::size_t b = 0;
+    while (b < kFilledUpTo.size() && filled > static_cast<std::size_t>(kFilledUpTo[b]))
+      ++b;
+    ++chunksByOrders[b];
+  }
+};
+
+// How the live orders are laid out at one moment of the day.
+struct BookShape {
+  std::size_t orders{}, levels{};
+  std::size_t chunks{};  // that hold a live order; 0: the book's queue has no chunks of one size
 };
 
 struct RealStats {
@@ -728,6 +745,7 @@ struct RealStats {
   uint64_t minRef{UINT64_MAX}, maxRef{}, maxAge{};
   std::size_t agedAdds{};  // adds after the snapshot (the orders the ages describe)
   std::array<MatchShape, 3> biggest{};  // the matches that filled the most orders, biggest first
+  std::vector<BookShape> shapes;        // through the day, with --check-every
   std::string error;  // empty: the engine followed the feed exactly
 };
 
@@ -765,6 +783,26 @@ auto checkBook(const Book &book, const LiveOrders &live, std::size_t at) -> std:
   return {};
 }
 
+template <class Book> auto shapeOf(const LiveOrders &live) -> BookShape {
+  auto different = [](auto &v) {
+    std::ranges::sort(v);
+    return v.size() - std::ranges::unique(v).size();
+  };
+  std::vector<std::pair<stockex::models::Price, stockex::models::Side>> levels;
+  levels.reserve(live.size());
+  for (const auto &[venue, e] : live)
+    levels.emplace_back(e.price, e.side);
+  BookShape shape{.orders = live.size(), .levels = different(levels)};
+  if constexpr (requires { Book::Queue::kChunkSize; }) {
+    std::vector<std::size_t> chunks;
+    chunks.reserve(live.size());
+    for (const auto &[venue, e] : live)
+      chunks.push_back(e.ref / Book::Queue::kChunkSize);
+    shape.chunks = different(chunks);
+  }
+  return shape;
+}
+
 // The checked pass, never timed: applies the feed to the book, keeps its own table of
 // what every live order should be, and stops at the first difference. Writes the book
 // calls it made to `ops` for the timed pass.
@@ -782,6 +820,8 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
   ops.reserve(ev.size());
   std::vector<uint64_t> venueOf{0};  // by order id; ids start at 1
   std::size_t nextCheck = checkEvery ? checkEvery : SIZE_MAX;
+  const std::size_t shapeEvery = checkEvery ? ev.size() / 21 + 1 : SIZE_MAX;  // 20 times, not at the end
+  std::size_t nextShape = shapeEvery;
 
   auto fail = [&](std::size_t i, std::string msg) {
     st.error = std::format("event {} (ts {}, type {}): {}", i, ev[i].ts, std::to_underlying(ev[i].type), msg);
@@ -949,12 +989,17 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
           shape.levels += k == 0 || m.fills_[k].price_ != m.fills_[k - 1].price_;
         if constexpr (requires { Book::Queue::kChunkSize; }) {
           // A reference is chunk * kChunkSize + slot, and a match empties a chunk before the next.
-          std::size_t last = SIZE_MAX;
+          std::size_t last = SIZE_MAX, filled = 0;
           for (std::size_t k = 0; k < n; ++k) {
             const std::size_t chunk = live.at(ev[i + 1 + k].ref).ref / Book::Queue::kChunkSize;
-            shape.chunks += chunk != last;
+            if (chunk != last && filled > 0) {
+              shape.addChunk(filled);
+              filled = 0;
+            }
+            ++filled;
             last = chunk;
           }
+          shape.addChunk(filled);
         }
         st.biggest.back() = shape;
         std::ranges::stable_sort(st.biggest, std::ranges::greater{}, &MatchShape::orders);
@@ -977,6 +1022,10 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
 
     if (live.size() > st.maxLive)
       st.maxLive = live.size();
+    if (i + 1 >= nextShape) {
+      st.shapes.push_back(shapeOf<Book>(live));
+      nextShape += shapeEvery;
+    }
     if (i + 1 >= nextCheck) {
       if (auto err = checkBook(*book, live, i); !err.empty()) {
         st.error = err;
@@ -1165,6 +1214,28 @@ auto printAgeReport(const RealStats &st, std::FILE *meta, bool print) -> void {
   }
 }
 
+// How full the chunks are through the day, and at the fullest moment seen.
+auto printBookShapes(const RealStats &st) -> void {
+  if (st.shapes.empty())
+    return;
+  auto line = [](std::string_view what, const BookShape &s) {
+    std::string text = std::format("  live book, {}: {} orders in {} price levels", what, s.orders, s.levels);
+    if (s.chunks)
+      text += std::format(" and {} chunks, {:.1f} orders per chunk", s.chunks,
+                          static_cast<double>(s.orders) / static_cast<double>(s.chunks));
+    std::println("{}", text);
+  };
+  BookShape sum;
+  for (const BookShape &s : st.shapes) {
+    sum.orders += s.orders;
+    sum.levels += s.levels;
+    sum.chunks += s.chunks;
+  }
+  const std::size_t n = st.shapes.size();
+  line(std::format("mean of {} moments", n), {sum.orders / n, sum.levels / n, sum.chunks / n});
+  line("fullest", *std::ranges::max_element(st.shapes, {}, &BookShape::orders));
+}
+
 // How many price levels and chunks the biggest matches went through: compare their time with
 // the row of bestCaseMatch that has as many live orders per chunk.
 auto printBiggestMatches(const RealStats &st) -> void {
@@ -1175,6 +1246,19 @@ auto printBiggestMatches(const RealStats &st) -> void {
     if (m.chunks)
       line += std::format(" and {} chunks, {:.1f} orders per chunk", m.chunks,
                           static_cast<double>(m.orders) / static_cast<double>(m.chunks));
+    std::println("{}", line);
+    if (m.chunks == 0)
+      continue;
+    line = "    chunks by orders filled in them:";
+    int from = 1;
+    for (std::size_t b = 0; b < m.chunksByOrders.size(); ++b) {
+      const bool more = b == MatchShape::kFilledUpTo.size();
+      const int to = more ? 0 : MatchShape::kFilledUpTo[b];
+      if (m.chunksByOrders[b] || (!more && to <= 64))
+        line += std::format(" {}={}", more ? std::format("{}+", from) : from == to ? std::format("{}", to) : std::format("{}-{}", from, to),
+                            m.chunksByOrders[b]);
+      from = to + 1;
+    }
     std::println("{}", line);
   }
 }
@@ -1303,6 +1387,7 @@ auto runReal(const std::string &path, const std::string &impl, const std::string
                  static_cast<double>(p.ns) / static_cast<double>(std::max<std::size_t>(ops.size(), 1)), st.checks, st.maxLive,
                  st.matchedExecs, st.auctionExecs, st.nonfifoExecs, config.text());
     printAgeReport(st, nullptr, true);
+    printBookShapes(st);
     printBiggestMatches(st);
     printWalkReport(st, nullptr, 0, nullptr, info);
     return 0;

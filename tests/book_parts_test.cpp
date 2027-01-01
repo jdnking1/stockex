@@ -28,13 +28,16 @@ using Queues = ::testing::Types<ChunkQueue<1>, ChunkQueue<4>, ChunkQueue<64>, Ch
                                 ChunkQueue<1, HeadScan::OneWord>, ChunkQueue<4, HeadScan::OneWord>,
                                 ChunkQueue<64, HeadScan::OneWord>,
                                 SmallFirstQueue<1, 2>, SmallFirstQueue<5, 13>, SmallFirstQueue<13, 61>,
-                                BitmapQueue, TailListQueue>;
+                                BitmapQueue, SizedBitmapQueue<1>, SizedBitmapQueue<5>, SizedBitmapQueue<32>,
+                                SizedBitmapQueue<64>, SizedBitmapQueue<128>, SizedBitmapQueue<256>, TailListQueue>;
 TYPED_TEST_SUITE(QueueTest, Queues);
 
 static_assert(OrderQueue<ChunkQueue<128>> && OrderQueue<ListQueue> && OrderQueue<ChunkQueue<64, HeadScan::OneWord>> &&
               FillingQueue<SmallFirstQueue<13, 61>> && OrderQueue<TailListQueue>);
 static_assert(FillingQueue<catalog::Bitmap64Sweep> && !FillingQueue<catalog::Bitmap64> &&
               InPlaceRemoval<catalog::Bitmap64>);
+static_assert(FillingQueue<catalog::Bitmap64Sweep256> && catalog::Bitmap64Sweep256::kFillsBeforeSweep == 256 &&
+              FillingQueue<SizedBitmapQueue<128>> && InPlaceRemoval<SizedBitmapQueue<128>>);
 static_assert(InPlaceRemoval<BitmapQueue> && !InPlaceRemoval<ChunkQueue<64>> && !InPlaceRemoval<TailListQueue>);
 
 TYPED_TEST(QueueTest, StartsEmpty) {
@@ -192,7 +195,9 @@ TYPED_TEST(QueueTest, ReferencesFindLiveOrdersOnly) {
 // ============================================================ filling queues
 
 template <class Q> class FillingQueueTest : public ::testing::Test {};
-using FillingQueues = ::testing::Types<SmallFirstQueue<5, 13>, SmallFirstQueue<13, 61>, BitmapQueue>;
+using FillingQueues = ::testing::Types<SmallFirstQueue<5, 13>, SmallFirstQueue<13, 61>, BitmapQueue,
+                                       SizedBitmapQueue<5>, SizedBitmapQueue<32>, SizedBitmapQueue<64>,
+                                       SizedBitmapQueue<128>, SizedBitmapQueue<256>>;
 TYPED_TEST_SUITE(FillingQueueTest, FillingQueues);
 
 // fill() against front() and pop() on a second queue with the same orders and holes: the same
@@ -282,6 +287,24 @@ TEST(BitmapQueue, RemovesInPlaceUnlessTheOrderIsAloneInItsChunk) {
   EXPECT_EQ(q.front()->orderId_, 2u);
   q.remove(b);
   EXPECT_TRUE(q.empty());
+}
+
+TEST(SizedBitmapQueue, RemovesInPlaceWhateverWordTheOtherOrdersAreIn) {
+  using Q = SizedBitmapQueue<128>;
+  Q::Context ctx{std::size_t{4}};
+  Q q{ctx};
+  std::vector<Q::Handle> h;
+  for (OrderId id = 0; id < 100; ++id)
+    h.push_back(q.push({id, 10}));
+  for (OrderId id = 1; id < 99; ++id)
+    ASSERT_TRUE(Q::removeInPlace(h[id])) << id;
+  EXPECT_TRUE(Q::removeInPlace(h[0])) << "99 is left, in the second word";
+  EXPECT_EQ(q.front()->orderId_, 99u);
+  EXPECT_FALSE(Q::removeInPlace(h[99]));
+  EXPECT_TRUE(Q::isLive(h[99])) << "false: nothing has changed";
+  q.remove(h[99]);
+  EXPECT_TRUE(q.empty());
+  EXPECT_EQ(q.push({200, 10}).index_, 0u) << "an empty chunk starts again from its first slot";
 }
 
 TEST(BitmapQueue, ReusesTheSlotsAtItsEndInTimeOrder) {

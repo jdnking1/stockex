@@ -12,6 +12,7 @@
 #include "book/levels.hpp"
 #include "book/list_queue.hpp"
 #include "book/order_book.hpp"
+#include "book/sized_bitmap_queue.hpp"
 #include "book/small_first_queue.hpp"
 #include "book/stats.hpp"
 #include "book/tail_list_queue.hpp"
@@ -49,8 +50,23 @@ struct Bitmap64 : BitmapQueue {
   auto fillPays() const noexcept -> bool = delete;  // not a FillingQueue
 };
 
+/// Bitmap64Sweep with a loop that starts sooner or later, and with chunks of other sizes. Bitmap64Generic
+/// is the control: Bitmap64Sweep again, from the code of the other sizes.
+struct Bitmap64Sweep64 : BitmapQueue {
+  using BitmapQueue::BitmapQueue;
+  static constexpr std::size_t kFillsBeforeSweep = 64;
+};
+struct Bitmap64Sweep256 : BitmapQueue {
+  using BitmapQueue::BitmapQueue;
+  static constexpr std::size_t kFillsBeforeSweep = 256;
+};
+using Bitmap32Sweep = SizedBitmapQueue<32>;
+using Bitmap64Generic = SizedBitmapQueue<64>;
+using Bitmap128Sweep = SizedBitmapQueue<128>;
+using Bitmap256Sweep = SizedBitmapQueue<256>;
+
 /// The book to use when the choice does not matter.
-using DefaultBook = OrderBook<Chunk<64>, Ladder<>>;
+using DefaultBook = OrderBook<Bitmap64Sweep, Ladder<>>;
 
 // Names: <queue>-<levels>[+stats].
 using Books = std::tuple<
@@ -72,6 +88,12 @@ using Books = std::tuple<
     Entry<"chunk64-1word-ladder", OrderBook<Chunk64Word, Ladder<>>>,
     Entry<"bitmap64-ladder", OrderBook<Bitmap64, Ladder<>>>,
     Entry<"bitmap64-sweep-ladder", OrderBook<Bitmap64Sweep, Ladder<>>>,
+    Entry<"bitmap64-sweep64-ladder", OrderBook<Bitmap64Sweep64, Ladder<>>>,
+    Entry<"bitmap64-sweep256-ladder", OrderBook<Bitmap64Sweep256, Ladder<>>>,
+    Entry<"bitmap32-sweep-ladder", OrderBook<Bitmap32Sweep, Ladder<>>>,
+    Entry<"bitmap64-generic-ladder", OrderBook<Bitmap64Generic, Ladder<>>>,
+    Entry<"bitmap128-sweep-ladder", OrderBook<Bitmap128Sweep, Ladder<>>>,
+    Entry<"bitmap256-sweep-ladder", OrderBook<Bitmap256Sweep, Ladder<>>>,
     Entry<"chunk13-61-sweep-ladder", OrderBook<Chunk13Then61, Ladder<>>>,
     Entry<"chunk32-ladder", OrderBook<Chunk<32>, Ladder<>>>,
     // diagnostic books: record what each add did to the levels (costs a little)
@@ -117,6 +139,16 @@ template <> struct QueueInfo<Bitmap64> {
 };
 template <> struct QueueInfo<Bitmap64Sweep> {
   static auto text() -> std::string { return "chunks of 64, bitmap only, long sweeps by chunk"; }
+};
+
+template <> struct QueueInfo<Bitmap64Sweep64> {
+  static auto text() -> std::string { return "chunks of 64, bitmap only, sweeps by chunk after 64 orders"; }
+};
+template <> struct QueueInfo<Bitmap64Sweep256> {
+  static auto text() -> std::string { return "chunks of 64, bitmap only, sweeps by chunk after 256 orders"; }
+};
+template <std::size_t N> struct QueueInfo<SizedBitmapQueue<N>> {
+  static auto text() -> std::string { return std::format("chunks of {}, bitmap only, long sweeps by chunk (any size)", N); }
 };
 
 template <std::size_t S, std::size_t N> struct QueueInfo<SmallFirstQueue<S, N>> {
