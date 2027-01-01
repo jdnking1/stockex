@@ -706,17 +706,6 @@ constexpr std::size_t kWalkBuckets = 7;
 struct MatchShape {
   std::size_t orders{}, levels{};
   std::size_t chunks{};  // 0: the book's queue has no chunks of one size
-  // Chunks by the orders the match filled in them: 1, 2, 3-4, 5-8, 9-16, 17-32, 33-64, more.
-  static constexpr std::array kFilledUpTo{1, 2, 4, 8, 16, 32, 64};
-  std::array<std::size_t, kFilledUpTo.size() + 1> chunksByOrders{};
-
-  auto addChunk(std::size_t filled) -> void {
-    ++chunks;
-    std::size_t b = 0;
-    while (b < kFilledUpTo.size() && filled > static_cast<std::size_t>(kFilledUpTo[b]))
-      ++b;
-    ++chunksByOrders[b];
-  }
 };
 
 struct RealStats {
@@ -960,17 +949,12 @@ auto checkedPass(const std::vector<RealEvent> &ev, bool matchMode, RealRecorder 
           shape.levels += k == 0 || m.fills_[k].price_ != m.fills_[k - 1].price_;
         if constexpr (requires { Book::Queue::kChunkSize; }) {
           // A reference is chunk * kChunkSize + slot, and a match empties a chunk before the next.
-          std::size_t last = SIZE_MAX, filled = 0;
+          std::size_t last = SIZE_MAX;
           for (std::size_t k = 0; k < n; ++k) {
             const std::size_t chunk = live.at(ev[i + 1 + k].ref).ref / Book::Queue::kChunkSize;
-            if (chunk != last && filled > 0) {
-              shape.addChunk(filled);
-              filled = 0;
-            }
-            ++filled;
+            shape.chunks += chunk != last;
             last = chunk;
           }
-          shape.addChunk(filled);
         }
         st.biggest.back() = shape;
         std::ranges::stable_sort(st.biggest, std::ranges::greater{}, &MatchShape::orders);
@@ -1191,19 +1175,6 @@ auto printBiggestMatches(const RealStats &st) -> void {
     if (m.chunks)
       line += std::format(" and {} chunks, {:.1f} orders per chunk", m.chunks,
                           static_cast<double>(m.orders) / static_cast<double>(m.chunks));
-    std::println("{}", line);
-    if (m.chunks == 0)
-      continue;
-    line = "    chunks by orders filled in them:";
-    int from = 1;
-    for (std::size_t b = 0; b < m.chunksByOrders.size(); ++b) {
-      const bool more = b == MatchShape::kFilledUpTo.size();
-      const int to = more ? 0 : MatchShape::kFilledUpTo[b];
-      if (!more || m.chunksByOrders[b])
-        line += std::format(" {}={}", more ? std::format("{}+", from) : from == to ? std::format("{}", to) : std::format("{}-{}", from, to),
-                            m.chunksByOrders[b]);
-      from = to + 1;
-    }
     std::println("{}", line);
   }
 }

@@ -53,7 +53,7 @@ public:
 
   explicit OrderBook(const BookConfig &cfg = {})
       : cfg_{cfg}, queues_{cfg}, bids_{cfg}, asks_{cfg}, fills_(cfg.maxMatchEvents),
-        stop_{fillsBeforeSweep(cfg)} {}
+        stop_{FillingQueue<Q> ? std::min(kFillsBeforeSweep, cfg.maxMatchEvents) : cfg.maxMatchEvents} {}
 
   OrderBook(const OrderBook &) = delete;
   OrderBook(OrderBook &&) = delete;
@@ -130,15 +130,9 @@ public:
   }
 
 private:
-  /// A match fills this many orders one by one before it hands long levels to a FillingQueue,
-  /// which says how many. Changing over costs more than 100 cycles, which only a long match
-  /// wins back.
-  static constexpr auto fillsBeforeSweep(const BookConfig &cfg) noexcept -> std::size_t {
-    if constexpr (FillingQueue<Q>)
-      return std::min(Q::kFillsBeforeSweep, cfg.maxMatchEvents);
-    else
-      return cfg.maxMatchEvents;
-  }
+  /// A match fills this many orders one by one before it hands long levels to a
+  /// FillingQueue. Changing over costs more than 100 cycles, which only a long match wins back.
+  static constexpr std::size_t kFillsBeforeSweep = 128;
 
   template <class SideT>
   auto addOn(SideT &levels, OrderId id, Price price, Quantity quantity) noexcept -> std::expected<OrderRef, BookError> {

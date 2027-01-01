@@ -37,7 +37,6 @@ namespace stockex::book {
 class BitmapQueue {
 public:
   static constexpr std::size_t kChunkSize = 64;
-  static constexpr std::size_t kFillsBeforeSweep = 128;  // see FillingQueue
 
   struct alignas(64) Chunk {
     std::uint64_t live{};  // one bit per slot that holds a live order; 0 in a free chunk

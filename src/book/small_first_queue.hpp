@@ -39,8 +39,6 @@ template <std::size_t S, std::size_t N> class SmallFirstQueue {
   static_assert(S >= 1 && S < N && N <= kMaxSlots, "a small chunk, then larger ones of at most 64 orders");
 
 public:
-  static constexpr std::size_t kFillsBeforeSweep = 64;  // see FillingQueue
-
   struct alignas(BasicOrder) Chunk {
     std::uint64_t live{};      // one bit per slot that holds a live order
     std::uint32_t used{};      // slots filled so far: the next push takes this one

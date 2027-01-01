@@ -56,13 +56,11 @@ concept OrderQueue =
 /// front() and pop() per order. The book uses it for long sweeps, on the levels where
 /// fillPays() says that it is faster. fill(quantity, price, out, room) writes at most `room`
 /// fills to `out` and stops when the quantity, the room or the queue runs out. None of the
-/// three is empty when the book calls it. A match fills Q::kFillsBeforeSweep orders one by one
-/// before the book asks at all.
+/// three is empty when the book calls it.
 template <class Q>
 concept FillingQueue = OrderQueue<Q> && requires(Q q, Quantity quantity, Price price, Fill *out, std::size_t room) {
   { q.fill(quantity, price, out, room) } -> std::same_as<Filled>;
   { q.fillPays() } -> std::same_as<bool>;
-  { Q::kFillsBeforeSweep } -> std::convertible_to<std::size_t>;
 };
 
 /// A queue that can take an order out without looking at anything but the order's own
