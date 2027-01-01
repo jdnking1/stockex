@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """many_days.py - does one book keep its advantage over another on many stocks and days?
 
-Runs scripts/ab_orderbook.sh on every stock and day, and says whether --book passes the rules to
-replace --against as the default (the constants below: fix them before the first run). Every day
-counts once, and a stock is judged by its median day.
+Runs scripts/ab_orderbook.sh on every stock and day, and puts the days together: what --book does
+to the common operations, and to the slowest matches, against --against. Every day counts once, and
+a stock is shown by its median day. To compare all the queues at once, see full_benchmark.py.
 
   python3 scripts/many_days.py prepare     # download (spends credits, asks first), convert, profile
   sudo bench-mode on ab
   python3 scripts/many_days.py run --book BOOK         # run it again to go on after a stop
   sudo bench-mode off
-  python3 scripts/many_days.py report --book BOOK      # the days together, and what the rules say
+  python3 scripts/many_days.py report --book BOOK      # the days together
 
 A day is only a fair test for a book that was not tuned on it: pass others with --days. `prepare`
 needs databento, `run` and `report` numpy. `run` reduces each day to one small file in <out>/days
@@ -31,6 +31,10 @@ import time
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True      # no __pycache__ in the repository
+sys.path.insert(0, str(SCRIPTS))
+import mbo_data  # noqa: E402
+
 ROOT = SCRIPTS.parent
 
 STOCKS = ["NVDA", "TSLA", "AAPL", "QQQ", "CSCO", "EXC", "INTC", "AAL", "MELI"]
@@ -38,12 +42,8 @@ STOCKS = ["NVDA", "TSLA", "AAPL", "QQQ", "CSCO", "EXC", "INTC", "AAL", "MELI"]
 # quarterly expiration of options (18 December).
 DAYS = ["2026-09-02", "2026-09-29", "2026-10-22", "2026-11-12", "2026-12-11", "2026-12-18"]
 
-# The rules for replacing the default book, --book against --against, on each stock's median day:
-MAX_DAY_SLOWER = 2.0            # %: the whole day
-MAX_TAIL_SLOWER_NS = 10.0       # adds and cancels, slowest 1 in 1,000
-MAX_SLOWEST_MATCH_SLOWER_NS = 100.0     # slowest match, where --book loses; it must win on most stocks
-
 CONFIGS = ["small", "standard", "large", "ipo"]
+LONGEST_MATCH = 16_384          # MAX_MATCH_EVENTS of mbo_to_events.py
 
 
 def stem(stock, day):
@@ -56,8 +56,33 @@ def files(data, stock, day):
             "json": data / f"{s}.events.json", "profile": data / f"{s}.profile.json"}
 
 
+def ready(f):
+    """Whether a day is converted and profiled, by a version of mbo_to_events.py that does it as today's."""
+    return all(f[k].exists() for k in ("events", "json", "profile")) and not old_events(f)
+
+
+def old_events(f):
+    """The first mbo_to_events.py replayed two kinds of matches as reported: those of more than 1,000 orders,
+    and those where the feed names the wrong side. Files with neither are the same in both versions."""
+    if not f["json"].exists():
+        return False
+    c = json.loads(f["json"].read_text())
+    long = c.get("too_long_groups", 0)
+    return ("aggressor on the resting side" in c.get("nonfifo_patterns", {})
+            or long > 0 and c.get("too_long_execs", 0) <= long * LONGEST_MATCH)
+
+
+def book_config(f):
+    """The smallest config that holds the day with headroom, from the numbers of its profile: what an old
+    profile says itself can be missing, or out of date. ipo if none does."""
+    p = json.loads(f["profile"].read_text())
+    orders, levels = p["max_live_orders"], max(p["max_price_levels_per_side"].values())
+    return next((name for name, most_orders, most_levels in mbo_data.BOOK_CONFIGS
+                 if orders * mbo_data.HEADROOM <= most_orders and levels * mbo_data.HEADROOM <= most_levels), None)
+
+
 def days_of(args):
-    return [(s, d) for d in args.days for s in args.stocks]
+    return getattr(args, "pairs", None) or [(s, d) for d in args.days for s in args.stocks]
 
 
 # ---------------------------------------------------------------- prepare
@@ -71,12 +96,12 @@ def step(cmd, log):
 def convert_day(args, tmp, stock, day):
     f = files(args.data, stock, day)
     name = stem(stock, day)
-    if not (f["events"].exists() and f["json"].exists()):
+    if not (f["events"].exists() and f["json"].exists()) or old_events(f):
         part = tmp / f"{name}.events"
         if err := step([SCRIPTS / "mbo_to_events.py", f["dbn"], "-o", part], tmp / f"{name}.convert.log"):
             return f"conversion failed: {err}"
+        os.replace(part, f["events"])       # then the .json: until it is there, the day is not ready
         os.replace(f"{part}.json", f["json"])
-        os.replace(part, f["events"])
     if not f["profile"].exists():
         part = tmp / f"{name}.profile.json"
         if err := step([SCRIPTS / "mbo_data.py", "profile", f["dbn"], "--json", part], tmp / f"{name}.profile.log"):
@@ -90,7 +115,9 @@ def cmd_prepare(args):
     tmp.mkdir(parents=True, exist_ok=True)
     todo = days_of(args)
     missing = [(s, d) for s, d in todo if not files(args.data, s, d)["dbn"].exists()
-               and not all(files(args.data, s, d)[k].exists() for k in ("events", "json", "profile"))]
+               and not ready(files(args.data, s, d))]
+    if old := [f"{s} {d}" for s, d in todo if old_events(files(args.data, s, d))]:
+        print("converted by an older mbo_to_events.py, to do again: " + ", ".join(old))
     if missing:
         print(f"{len(missing)} days to download into {args.data}: this spends Databento credits "
               "(price: scripts/mbo_data.py cost STOCK DAY...)")
@@ -116,35 +143,32 @@ def cmd_prepare(args):
             print(f"[{n}/{len(todo)}] {s} {d}: {failed.get((s, d), 'ok')}", flush=True)
 
     print(f"\n{'':<17} {'events':>12} {'live orders':>12} {'levels/side':>12} {'largest match':>14}  {'config':<9} notes")
-    for s in args.stocks:
-        for d in args.days:
-            f = files(args.data, s, d)
-            if (s, d) in failed:
-                print(f"{s:<5} {d}   {failed[(s, d)]}")
-                continue
-            c, p = json.loads(f["json"].read_text()), json.loads(f["profile"].read_text())
-            notes = []
-            adds = p["actions"].get("A", 0)
-            if adds and p["off_tick_prices"] > adds / 1000:
-                notes.append(f"{p['off_tick_prices']:,} prices off the cent grid")
-            if not p["book_config"]:
-                notes.append("too big for the named configs with 2x headroom: runs with ipo")
-            m, nf = c.get("match_execs", 0), c.get("nonfifo_execs", 0)
-            if m + nf and nf > 0.25 * (m + nf):
-                notes.append(f"{100 * nf / (m + nf):.0f}% of executions not in price-time order (replayed as reported)")
-            print(f"{s:<5} {d}  {c['events_out']:12,} {p['max_live_orders']:12,} {max(p['max_price_levels_per_side'].values()):12,}"
-                  f" {c.get('max_execs_per_match', 0):14,}  {p['book_config'] or 'ipo':<9} {'; '.join(notes)}")
+    for s, d in sorted(todo, key=lambda x: args.stocks.index(x[0])):
+        f = files(args.data, s, d)
+        if (s, d) in failed:
+            print(f"{s:<5} {d}   {failed[(s, d)]}")
+            continue
+        c, p, config = json.loads(f["json"].read_text()), json.loads(f["profile"].read_text()), book_config(f)
+        notes = []
+        adds = p["actions"].get("A", 0)
+        if adds and p["off_tick_prices"] > adds / 1000:
+            notes.append(f"{p['off_tick_prices']:,} prices off the cent grid")
+        if not config:
+            notes.append("too big for the named configs with 2x headroom: runs with ipo")
+        m, nf = c.get("match_execs", 0), c.get("nonfifo_execs", 0)
+        if m + nf and nf > 0.25 * (m + nf):
+            notes.append(f"{100 * nf / (m + nf):.0f}% of executions not in price-time order (replayed as reported)")
+        print(f"{s:<5} {d}  {c['events_out']:12,} {p['max_live_orders']:12,} {max(p['max_price_levels_per_side'].values()):12,}"
+              f" {c.get('max_execs_per_match', 0):14,}  {config or 'ipo':<9} {'; '.join(notes)}")
     if failed:
         sys.exit(f"\n{len(failed)} days failed (run the same command again to retry them)")
-    print("\nready: sudo bench-mode on ab; python3 scripts/many_days.py run --book BOOK; sudo bench-mode off")
+    print("\nready: " + getattr(args, "ready", "sudo bench-mode on ab; python3 scripts/many_days.py run --book BOOK; sudo bench-mode off"))
 
 
 # ---------------------------------------------------------------- run
 def reduce_day(raw, a, b, rounds):
     """The medians over the runs of one comparison: latencies in ns, and what the matches were."""
     import numpy as np
-    sys.dont_write_bytecode = True      # no __pycache__ in the repository
-    sys.path.insert(0, str(SCRIPTS))
     import abstat
 
     with open(raw / "manifest.csv") as f:
@@ -218,9 +242,9 @@ def cmd_run(args):
         names = []
         for d in args.days:
             f = files(args.data, s, d)
-            if not all(f[k].exists() for k in ("events", "json", "profile")):
+            if not ready(f):
                 sys.exit(f"{s} {d} is not ready: python3 scripts/many_days.py prepare")
-            names.append(json.loads(f["profile"].read_text())["book_config"] or "ipo")
+            names.append(book_config(f) or "ipo")
         config[s] = max(names, key=CONFIGS.index)
 
     todo = [(s, d) for s, d in days_of(args) if not (done_dir / f"{stem(s, d)}.json").exists()]
@@ -343,14 +367,6 @@ def spearman(x, y):
     return num / den if den else float("nan")
 
 
-def rule(text, stocks, values, ok, show):
-    bad = [s for s in stocks if not ok(values[s])]
-    print(f"  {'MISSED' if bad else 'met   '}  {text}")
-    if bad:
-        print("          " + ", ".join(f"{s} {show(values[s])}" for s in bad))
-    return not bad
-
-
 def cmd_report(args):
     a, b, rows = args.against, args.book, []
     for f in sorted((args.out / "days").glob("*.json")):
@@ -367,7 +383,7 @@ def cmd_report(args):
     if gone:
         print("  missing: " + ", ".join(gone))
     if not complete:
-        print("\nNOT COMPLETE: what the rules say below can still change.")
+        print("\nNOT COMPLETE: the medians below can still change.")
 
     def med(rows, key, stocks):
         return {s: statistics.median(v) for s in stocks if (v := [r[key] for r in rows if r["stock"] == s and key in r])}
@@ -383,21 +399,14 @@ def cmd_report(args):
                 statistics.median(r["slowest_b"] for r in rows if r["stock"] == s)) for s in stocks}
     print(f"\n   slowest match, median day ({a} -> {b}): " + ", ".join(f"{s} {ns(x)} -> {ns(y)}" for s, (x, y) in slow.items()))
 
-    print("\n== What the rules say" + ("" if complete else " (NOT COMPLETE)"))
-    day = med(rows, "day_pct", stocks)
-    met = rule(f"whole day at most {MAX_DAY_SLOWER:g}% slower on every stock", stocks, day,
-               lambda x: x <= MAX_DAY_SLOWER, lambda x: f"{x:+.1f}%")
-    for op, title in (("add", "adds"), ("cancel", "cancels")):
-        met &= rule(f"slowest 1 in 1,000 {title} at most {MAX_TAIL_SLOWER_NS:g} ns slower on every stock", stocks,
-                    med(rows, f"{op}_p999_ns", stocks), lambda x: x <= MAX_TAIL_SLOWER_NS, lambda x: f"{x:+.1f} ns")
-    diff = med(rows, "slowest_ns", stocks)
-    wins = [s for s in stocks if diff[s] < 0]
-    most = len(wins) > len(stocks) / 2
-    met &= most
-    print(f"  {'met   ' if most else 'MISSED'}  slowest match faster on most stocks ({len(wins)} of {len(stocks)})")
-    met &= rule(f"slowest match never {MAX_SLOWEST_MATCH_SLOWER_NS:g} ns slower or more", stocks, diff,
-                lambda x: x < MAX_SLOWEST_MATCH_SLOWER_NS, lambda x: f"+{ns(x)}")
-    print(f"  => {b} " + ("can replace" if met else "does not replace") + f" {a} as the default")
+    print("\n== The worst stock, on its median day")
+    for key, title, show in (("day_pct", "whole day", lambda x: f"{x:+.1f}%"), ("match_mean_pct", "average match", lambda x: f"{x:+.1f}%"),
+                             ("add_p999_ns", "slowest 1 in 1,000 adds", lambda x: f"{x:+.1f} ns"),
+                             ("cancel_p999_ns", "slowest 1 in 1,000 cancels", lambda x: f"{x:+.1f} ns"),
+                             ("slowest_ns", "slowest match", lambda x: f"{x:+.0f} ns")):
+        if m := med(rows, key, stocks):
+            worst = max(m, key=m.get)
+            print(f"  {title:<28} {show(m[worst]):>10}  ({worst})   faster on {sum(x < 0 for x in m.values())} of {len(m)} stocks")
 
     print("\n== Does it depend on how deep the matches go?")
     deep = sorted((r for r in rows if "largest_match" in r), key=lambda r: r["largest_match"])
