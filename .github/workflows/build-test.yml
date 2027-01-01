@@ -16,15 +16,15 @@ jobs:
       fail-fast: false
       matrix:
         build_type: [Release]
-        c_compiler: [gcc-14, clang-18]
+        c_compiler: [gcc-16, clang-23]
         include:
           - os: ubuntu-latest
-            c_compiler: gcc-14
-            cpp_compiler: g++-14
+            c_compiler: gcc-16
+            cpp_compiler: g++-16
             extra_cmake_flags: ""
           - os: ubuntu-latest
-            c_compiler: clang-18
-            cpp_compiler: clang++-18
+            c_compiler: clang-23
+            cpp_compiler: clang++-23
             extra_cmake_flags: "-DCMAKE_CXX_FLAGS=-stdlib=libc++ -DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++"
 
     steps:
@@ -35,13 +35,13 @@ jobs:
       run: |
         sudo apt-get update
 
-        if [ "${{ matrix.c_compiler }}" = "gcc-14" ]; then
+        if [ "${{ matrix.c_compiler }}" = "gcc-16" ]; then
           # Add the toolchain PPA to get access to newer GCC versions
           sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
           sudo apt-get update
-          sudo apt-get install -y g++-14
-        elif [ "${{ matrix.c_compiler }}" = "clang-18" ]; then
-          sudo apt-get install -y clang-18 libc++-18-dev libc++abi-18-dev
+          sudo apt-get install -y g++-16
+        elif [ "${{ matrix.c_compiler }}" = "clang-23" ]; then
+          sudo apt-get install -y clang-23 libc++-18-dev libc++abi-18-dev
         fi
 
     - name: Configure CMake
