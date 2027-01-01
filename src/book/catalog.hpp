@@ -50,8 +50,12 @@ struct Bitmap64 : BitmapQueue {
   auto fillPays() const noexcept -> bool = delete;  // not a FillingQueue
 };
 
-/// Bitmap64Sweep with a loop that starts later, and with chunks of other sizes. Bitmap64Generic
+/// Bitmap64Sweep with a loop that starts sooner or later, and with chunks of other sizes. Bitmap64Generic
 /// is the control: Bitmap64Sweep again, from the code of the other sizes.
+struct Bitmap64Sweep64 : BitmapQueue {
+  using BitmapQueue::BitmapQueue;
+  static constexpr std::size_t kFillsBeforeSweep = 64;
+};
 struct Bitmap64Sweep256 : BitmapQueue {
   using BitmapQueue::BitmapQueue;
   static constexpr std::size_t kFillsBeforeSweep = 256;
@@ -84,6 +88,7 @@ using Books = std::tuple<
     Entry<"chunk64-1word-ladder", OrderBook<Chunk64Word, Ladder<>>>,
     Entry<"bitmap64-ladder", OrderBook<Bitmap64, Ladder<>>>,
     Entry<"bitmap64-sweep-ladder", OrderBook<Bitmap64Sweep, Ladder<>>>,
+    Entry<"bitmap64-sweep64-ladder", OrderBook<Bitmap64Sweep64, Ladder<>>>,
     Entry<"bitmap64-sweep256-ladder", OrderBook<Bitmap64Sweep256, Ladder<>>>,
     Entry<"bitmap32-sweep-ladder", OrderBook<Bitmap32Sweep, Ladder<>>>,
     Entry<"bitmap64-generic-ladder", OrderBook<Bitmap64Generic, Ladder<>>>,
@@ -136,6 +141,9 @@ template <> struct QueueInfo<Bitmap64Sweep> {
   static auto text() -> std::string { return "chunks of 64, bitmap only, long sweeps by chunk"; }
 };
 
+template <> struct QueueInfo<Bitmap64Sweep64> {
+  static auto text() -> std::string { return "chunks of 64, bitmap only, sweeps by chunk after 64 orders"; }
+};
 template <> struct QueueInfo<Bitmap64Sweep256> {
   static auto text() -> std::string { return "chunks of 64, bitmap only, sweeps by chunk after 256 orders"; }
 };

@@ -9,9 +9,9 @@
   sudo bench-mode off
   python3 scripts/full_benchmark.py report      # the summary, and one archive with all the results and profiles
 
-There are two sets of queues. The first compares the designs. The second, with --plan sizes after
-each command, compares one design at chunks of 32, 64, 128 and 256, and what each part of it brings.
-Each has its own results and archive.
+There are three sets of queues, each with its own results and archive. The first compares the designs.
+--plan sizes, after each command, compares one design at chunks of 32, 64, 128 and 256, and what each
+part of it brings. --plan sizes-only is those four sizes again, and a loop that starts sooner.
 
 On each day every book runs once per round, in random order, so they all share the same baseline.
 Latencies and counters are measured in separate runs. Each run is reduced as soon as it ends and its
@@ -114,6 +114,18 @@ PLANS = {
                  ("loop-from-256", "bitmap64-loop")]
                 + [(x, "list") for x in ("bitmap64-loop", "size32", "size64", "size128", "size256", "list-again")]),
 }
+
+# In the first runs of "sizes", the code for more than one word of bitmap made each order of a match wait
+# for the one before: 128 and 256 were slower for that, not for their size. This is them again, and a
+# loop that starts after 64 orders, which "sizes" does not have.
+SIZES = {k: v for k, v in PLANS["sizes"].books.items() if k.startswith("size")}
+PLANS["sizes-only"] = Plan(
+    out="results/sizes-only",
+    books={"bitmap64-loop": PLANS["sizes"].books["bitmap64-loop"], "loop-from-64": "bitmap64-sweep64-ladder"} | SIZES,
+    again={"size64-again": SIZES["size64"]},
+    counters=PLANS["sizes"].counters,
+    against=[(x, "size64") for x in ("size32", "size128", "size256", "size64-again")]
+            + [(x, "bitmap64-loop") for x in ("size64", "loop-from-64")])
 
 BEST_CASE = ["7381", "9016"]        # the biggest matches of SPCX 2026-06-12 and NVDA 2026-11-12
 
@@ -394,7 +406,7 @@ def cmd_trial(args):
     todo = jobs_of(args)
     total = sum(work(args, *j) * per_byte + len(args.plan.books_of(j[0], j[1])) * j[2] * args.pause for j in todo)
     for label, b in r["books"].items():
-        print(f"  {label:<14} whole day {b['day_ns'] / 1e6:8.1f} ms   slowest match {b['ops'].get('MATCH', {}).get('max', 0):8.0f} ns")
+        print(f"  {label:<14} whole day {b['day_ns'] / 1e6:8.1f} ms   average match {b['ops'].get('MATCH', {}).get('mean', 0):6.1f} ns   slowest match {b['ops'].get('MATCH', {}).get('max', 0):8.0f} ns")
     for label, lines in where.items():
         print(f"  {label:<14} {full[0]} {next((x for x in lines if x.startswith('live book, fullest')), 'ok')}")
     print(f"it works ({took:.0f} s). All of it, with {args.rounds} rounds: very roughly {minutes(total)}.\n"
@@ -484,7 +496,7 @@ def write_days(args):
         row["price_low"], row["price_high"] = p.get("price_range") or (None, None)
         if r.exists():
             x = json.loads(r.read_text())
-            row |= {"config": x["config"]} | {f"ops_{op}": v["n"] for op, v in x["books"]["list"]["ops"].items()}
+            row |= {"config": x["config"]} | {f"ops_{op}": v["n"] for op, v in next(iter(x["books"].values()))["ops"].items()}
             row |= {k: x["feed"].get(k) for k in ("matched_execs", "auction_execs", "nonfifo_execs")}
             row |= {f"matches_{k}": v for k, v in x.get("matches", {}).items() if isinstance(v, int)}
         rows.append(row)
@@ -547,7 +559,7 @@ def main():
     for name in commands:
         p = sub.add_parser(name)
         p.add_argument("--data", type=Path, default=Path("data"))
-        p.add_argument("--plan", choices=PLANS, default="queues", help="which queues: the designs, or the sizes (default queues)")
+        p.add_argument("--plan", choices=PLANS, default="queues", help="which queues, see above (default queues)")
         p.add_argument("--out", type=Path, help="default: " + " or ".join(f"{x.out} ({k})" for k, x in PLANS.items()))
         p.add_argument("--rounds", type=int, default=10, help="runs of every book on every day (default 10)")
         p.add_argument("--counter-rounds", type=int, default=5, help="the same for the counters (default 5)")

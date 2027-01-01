@@ -221,44 +221,56 @@ private:
 
   /// The slot after the last live order, 0 if there is none.
   [[nodiscard]] static auto end(const Chunk &c) noexcept -> std::size_t {
-    for (std::size_t at = kWords; at-- > 1;)
+    for (std::size_t at = kWords; at-- > 1;) {
       if (word(c, at) != 0)
         return at * kBits + static_cast<std::size_t>(std::bit_width(word(c, at)));
+      keepBranch(at);
+    }
     return static_cast<std::size_t>(std::bit_width(word(c, 0)));
   }
 
   /// The first word with a live order, for a chunk that has one.
   [[nodiscard]] static auto firstWord(const Chunk &c) noexcept -> std::size_t {
     std::size_t at = 0;
-    while (at + 1 < kWords && word(c, at) == 0)
+    while (at + 1 < kWords && word(c, at) == 0) {
       ++at;
+      keepBranch(at);
+    }
     return at;
   }
 
   [[nodiscard]] static auto hasLive(const Chunk &c) noexcept -> bool {
-    if constexpr (kOneWord)
-      return c.live != 0;
-    std::uint64_t any = 0;
-    for (std::size_t at = 0; at < kWords; ++at)
-      any |= word(c, at);
-    return any != 0;
+    for (std::size_t at = 0; at < kWords; ++at) {
+      if (word(c, at) != 0)
+        return true;
+      keepBranch(at);
+    }
+    return false;
   }
 
   /// Whether a word other than `at` has a live order.
   [[nodiscard]] static auto liveOutside(const Chunk &c, std::size_t at) noexcept -> bool {
-    std::uint64_t any = 0;
-    for (std::size_t i = 0; i < kWords; ++i)
-      any |= i == at ? 0 : word(c, i);
-    return any != 0;
+    for (std::size_t i = 0; i < kWords; ++i) {
+      if (i != at && word(c, i) != 0)
+        return true;
+      keepBranch(i);
+    }
+    return false;
   }
 
-  /// At most the 17 lines of a chunk of 64: a larger one is read in order, and the processor
-  /// sees the rest coming by itself.
+  /// Makes the compiler keep the branch it is in. Without it, which word to use is computed from
+  /// the words, or they are read together as a vector: either way each order of a match waits for
+  /// the bitmap written by the one before, for 13 cycles or more. A branch is guessed, and the
+  /// answer rarely changes from one order to the next.
+  static auto keepBranch(std::size_t &at) noexcept -> void {
+    if constexpr (!kOneWord)
+      __asm__("" : "+r"(at));
+  }
+
   static auto prefetch(const Chunk *c) noexcept -> void {
     if (!c)
       return;
-    constexpr std::size_t kBytes = sizeof(Chunk) < 17 * 64 ? sizeof(Chunk) : 17 * 64;
-    for (std::size_t at = 0; at < kBytes; at += alignof(Chunk))
+    for (std::size_t at = 0; at < sizeof(Chunk); at += alignof(Chunk))
       __builtin_prefetch(reinterpret_cast<const std::byte *>(c) + at, 1);
   }
 
