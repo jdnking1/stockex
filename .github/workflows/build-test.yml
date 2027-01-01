@@ -1,4 +1,4 @@
-name: Multi-Compiler Build And Test 
+name: Multi-Compiler Build And Test
 
 on:
   push:
@@ -11,50 +11,51 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
-        build_type: [Release]
-        c_compiler: [gcc-14, clang-18]
         include:
-          - os: ubuntu-latest
-            c_compiler: gcc-14
+          - c_compiler: gcc-14
             cpp_compiler: g++-14
-            extra_cmake_flags: ""
-          - os: ubuntu-latest
-            c_compiler: clang-18
-            cpp_compiler: clang++-18
-            extra_cmake_flags: "-DCMAKE_CXX_FLAGS=-stdlib=libc++ -DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++"
+          - c_compiler: gcc-16
+            cpp_compiler: g++-16
+          - c_compiler: clang-23
+            cpp_compiler: clang++-23
+            llvm: 23
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
-   
+      uses: actions/checkout@v5
+
+    - name: Add LLVM repository
+      if: matrix.llvm
+      run: |
+        sudo install -d -m 0755 /etc/apt/keyrings
+        wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/llvm.asc >/dev/null
+        echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-${{ matrix.llvm }} main" \
+          | sudo tee /etc/apt/sources.list.d/llvm.list
+
     - name: Install Dependencies and Compiler
       run: |
         sudo apt-get update
-
-        if [ "${{ matrix.c_compiler }}" = "gcc-14" ]; then
-          # Add the toolchain PPA to get access to newer GCC versions
-          sudo add-apt-repository -y ppa:ubuntu-toolchain-r/test
-          sudo apt-get update
-          sudo apt-get install -y g++-14
-        elif [ "${{ matrix.c_compiler }}" = "clang-18" ]; then
-          sudo apt-get install -y clang-18 libc++-18-dev libc++abi-18-dev
+        if [ -n "${{ matrix.llvm }}" ]; then
+          sudo apt-get install -y clang-${{ matrix.llvm }} libc++-${{ matrix.llvm }}-dev libc++abi-${{ matrix.llvm }}-dev
+        else
+          sudo apt-get install -y ${{ matrix.cpp_compiler }}
         fi
 
     - name: Configure CMake
       run: >
-        cmake -B ${{github.workspace}}/build
-        -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}}
-        -DCMAKE_C_COMPILER=${{matrix.c_compiler}}
-        -DCMAKE_CXX_COMPILER=${{matrix.cpp_compiler}}
-        ${{matrix.extra_cmake_flags}}
+        cmake -B ${{ github.workspace }}/build
+        -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
+        -DCMAKE_C_COMPILER=${{ matrix.c_compiler }}
+        -DCMAKE_CXX_COMPILER=${{ matrix.cpp_compiler }}
+        ${{ matrix.llvm && '-DCMAKE_CXX_FLAGS=-stdlib=libc++' || '' }}
 
     - name: Build Project
-      run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}}
+      run: cmake --build ${{ github.workspace }}/build --config ${{ env.BUILD_TYPE }}
 
     - name: Run Tests
-      working-directory: ${{github.workspace}}/build/tests
-      run: ctest -C ${{env.BUILD_TYPE}}
+      working-directory: ${{ github.workspace }}/build/tests
+      run: ctest -C ${{ env.BUILD_TYPE }} --output-on-failure
