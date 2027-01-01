@@ -66,7 +66,7 @@ using Bitmap128Sweep = SizedBitmapQueue<128>;
 using Bitmap256Sweep = SizedBitmapQueue<256>;
 
 /// The book to use when the choice does not matter.
-using DefaultBook = OrderBook<Chunk<64>, Ladder<>>;
+using DefaultBook = OrderBook<Bitmap64Sweep, Ladder<>>;
 
 // Names: <queue>-<levels>[+stats].
 using Books = std::tuple<
